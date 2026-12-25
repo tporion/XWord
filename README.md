@@ -64,7 +64,7 @@ cd XWord
 ./gradlew assembleRelease --no-daemon
 ```
 
-构建产物位于 `app/build/outputs/apk/release/app-release.apk`。仓库已配置 GitHub Actions（[release.yml](.github/workflows/release.yml)），推送 `v*` 标签即可自动云端构建并上传 APK 到对应 Release。
+构建产物位于 `app/build/outputs/apk/release/app-release.apk`。
 
 ---
 

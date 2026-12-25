@@ -1,46 +1,58 @@
 # XWord
 
-> 刷 X (Twitter) 时的无感英语查词与沉浸式记忆伴侣（Android + LSPosed / Vector 模块）
+> 刷 X (Twitter) 时的无感划词查词、原句收藏与艾宾浩斯磁卡复习工具（Android + LSPosed / Vector 模块）
 
-在 X 推文中长按选中不认识的英文单词，点击工具栏「**查词**」即可在原页面弹出查词卡片——**自动抓取当前推文的完整原句**，离线毫秒级出释义，并排入艾宾浩斯遗忘曲线磁卡复习。
+在 X 推文中长按选中不认识的英文单词，点击工具栏「**查词**」即可在当前页面弹出释义卡片——**自动抓取该条推文的完整原句**，毫秒级离线查词，并按遗忘曲线安排每日复习。
+
+[![Release](https://img.shields.io/github/v/release/tporion/XWord?style=flat-square)](https://github.com/tporion/XWord/releases/latest)
+[![License](https://img.shields.io/github/license/tporion/XWord?style=flat-square)](LICENSE)
+
+---
+
+## 下载安装
+
+前往 [Releases](https://github.com/tporion/XWord/releases/latest) 下载最新的 **`XWord-v0.4.2.apk`** 安装即可。
+
+### 激活步骤
+1. 安装 APK 后，打开 **Vector / LSPosed** 管理器，启用 **XWord** 模块。
+2. 在作用域中勾选 **X (`com.twitter.android`)**（如需在其他英文阅读 App 中使用，也可一并勾选）。
+3. **强行停止 X 并重新打开**，使 Hook 生效。
+4. 在英文推文中长按选中单词，点击悬浮菜单中的「**查词**」即可弹窗查词并自动保存原句。
+
+> 未激活 Xposed 模块时，也可通过系统文本选中菜单的「查词（PROCESS_TEXT）」进行单独查词。
 
 ---
 
 ## 核心特性
 
-- **无感查词 & 空间坐标原句抓取（Xposed / Vector Hook v4）**
+- **无感划词 & 空间坐标原句抓取**
   - 在 X 文本选中悬浮菜单注入「**查词**」入口。
-  - 结合 `ActionMode.Callback2.onGetContentRect`、Framework 渲染缓冲（`StaticLayout` / `BoringLayout` / `TextView`）与 Jetpack Compose `SemanticsNode` 屏幕坐标，精准锁定当前选中推文原句，不会被下方回复同词干扰。
-  - 自动过滤「显示更多 / Show more」等截断与 UI 杂项。
-- **30 万+ 离线大词库 + X 高频词表**
-  - 内置压缩离线词库（`307,163` 词条：26.1 万+ 单词 + 4.5 万+ 英文短语与固定搭配），并额外补充 X / AI / 科技 / 创业 / 社媒高频词（带 `X高频` 标签，如 `vibe coding`、`dogfooding`、`hallucination`、`enshittification` 等）。
-  - 弹窗内置**上下文短语自动识别**：即使只选中单个词（如 `go` 或 `doubled`），也会自动提示一键切换为完整短语（`go out` / `double down`）。
+  - 结合 `ActionMode.Callback2.onGetContentRect`、Framework 渲染缓冲（`StaticLayout` / `BoringLayout` / `TextView`）与 Jetpack Compose `SemanticsNode` 屏幕坐标，精准锁定当前选中推文的完整原句，不会被下方回复中的相同单词干扰。
+  - 自动过滤「显示更多 / Show more」等截断提示与界面杂项。
+
+- **30 万+ 离线大词库 & 上下文短语识别**
+  - 内置压缩离线词库（`307,163` 词条：26.1 万+ 英文单词 + 4.5 万+ 短语与固定搭配），并额外收录 X / AI / 科技 / 创业 / 社媒高频词（带 `X高频` 标签，如 `vibe coding`、`dogfooding`、`hallucination`、`enshittification` 等）。
+  - 弹窗自动识别上下文短语：即使只选中单个词（如 `go` 或 `doubled`），也会提示一键切换为完整短语（如 `go out` / `double down`）。
   - 支持同句多词关联与轻点速查。
+
 - **Apple 风格液态玻璃 UI & 艾宾浩斯磁卡复习**
-  - 顶部大标题 + 底部悬浮液态玻璃（AGSL Liquid Glass）导航栏 + 原生 iOS 风格横向 Push 二级页面。
-  - 首页二元滑动磁卡（左滑不认识本轮重现 / 右滑记住了按 SM-2 曲线安排间隔），支持单步弹性撤回与每日定量提醒。
+  - 大标题布局、AGSL 实时液态玻璃悬浮底栏与 iOS 风格横向 Push 二级页面。
+  - 首页二元滑动磁卡（左滑「不认识」本轮重现 / 右滑「记住了」按 SM-2 曲线安排间隔），支持单步弹性撤回与每日定量提醒。
+
 - **多协议自定义 AI 语境解析 & 可选 AI TTS**
-  - 支持完全自定义的 **OpenAI 兼容**、**Anthropic**、**Gemini 原生** 协议（支持自动拉取 `/models` 与连通性测试），结合推文语境解释熟词僻义与地道表达。
-  - 支持可选 **AI TTS**（OpenAI `/v1/audio/speech` & Gemini 原生音频），默认仅用于例句朗读，配合 **LRU 本地音频缓存上限（30/50/100 MB / 不限）** 与一键清理。
+  - 纯自定义配置，支持 **OpenAI 兼容**、**Anthropic** 与 **Gemini 原生** 协议（支持自动拉取模型列表与连通性测试），结合推文语境解释熟词僻义与地道表达。
+  - 可选开启 **AI TTS**（OpenAI `/v1/audio/speech` & Gemini 原生音频），默认仅用于例句朗读，并提供 **LRU 本地音频缓存上限（30 / 50 / 100 MB / 不限）** 与一键清理。
+
 - **AnkiDroid 直连同步 & 多格式导出**
-  - 支持通过 AnkiDroid 公开 `FlashCardsContract` API 一键写入「XWord」牌组（自动去重）。
-  - 支持导出纯单词（`.txt`，适配墨墨/欧路/百词斩）、Anki `.tsv`、`.csv` 和 Markdown 笔记。
+  - 通过 AnkiDroid 公开 `FlashCardsContract` API 一键写入「XWord」牌组（自动跳过重复词），卡片内置高亮例句、AI 解析与笔记。
+  - 同时支持导出纯单词（`.txt`，适配墨墨 / 欧路 / 百词斩）、Anki `.tsv`、`.csv` 和 Markdown 笔记。
 
 ---
 
 ## 环境要求
 
-- Android 8.0+ (`minSdk = 26`, `targetSdk = 35`)
-- 已 Root 设备（KernelSU / Magisk）+ **LSPosed** 或 **Vector** 框架（用于 X 内划词抓句；未激活模块时也可通过系统选中菜单「查词 / PROCESS_TEXT」单独查词）
-
----
-
-## 安装与激活
-
-1. 从 [Releases](../../releases) 下载最新的 `XWord-v*.apk` 并安装。
-2. 打开 **Vector / LSPosed**，启用 **XWord** 模块，并在作用域中勾选 **X (`com.twitter.android`)**（及你希望支持的其他英文阅读 App）。
-3. **强行停止 X 后重新打开**。
-4. 在任意英文推文中长按选中单词，点击菜单中的「**查词**」即可使用。
+- Android 8.0+（`minSdk = 26`，`targetSdk = 35`）
+- Root 环境（KernelSU / Magisk）+ **LSPosed** 或 **Vector** 框架
 
 ---
 
@@ -52,7 +64,7 @@ cd XWord
 ./gradlew assembleRelease --no-daemon
 ```
 
-构建产物位于 `app/build/outputs/apk/release/app-release.apk`。
+构建产物位于 `app/build/outputs/apk/release/app-release.apk`。仓库已配置 GitHub Actions（[release.yml](.github/workflows/release.yml)），推送 `v*` 标签即可自动云端构建并上传 APK 到对应 Release。
 
 ---
 

@@ -64,3 +64,5 @@ cd XWord
 - [AnkiDroid](https://github.com/ankidroid/Anki-Android) — 公开 `FlashCardsContract` 数据同步接口规范
 
 详细第三方许可说明见 [NOTICE](NOTICE)。本项目以 [MIT License](LICENSE) 开源。
+
+> 说明：本项目在设计与开发过程中借助 **Google Gemini** 辅助完成代码编写与问题排查。

@@ -47,6 +47,14 @@ class XWordApp : Application() {
         audioPlayer.speak(text, isSentence = isSentence, prefs = prefs)
     }
 
+    fun prefetchAudio(text: String, isSentence: Boolean = true) {
+        audioPlayer.prefetch(text, isSentence = isSentence, prefs = prefs)
+    }
+
+    fun stopAudio() {
+        audioPlayer.stop()
+    }
+
     companion object {
         @Volatile
         lateinit var instance: XWordApp

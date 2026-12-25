@@ -64,6 +64,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.kyant.shapes.Capsule
 import com.kyant.shapes.RoundedRectangle
+import com.xword.app.XWordApp
 import com.xword.app.data.ReviewRating
 import com.xword.app.data.SrsScheduler
 import com.xword.app.data.TodayReviewSummary
@@ -71,7 +72,10 @@ import com.xword.app.data.VocabEntry
 import com.xword.app.ui.apple.AppleCard
 import com.xword.app.ui.apple.AppleIcons
 import com.xword.app.ui.apple.AppleTheme
+import com.xword.app.ui.apple.SentenceSpeakPill
+import com.xword.app.ui.apple.WordSpeakCircleButton
 import com.xword.app.util.ComposeHighlightUtil
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -117,6 +121,16 @@ fun FlashcardHomeScreen(
 
     val currentCard = sessionQueue.firstOrNull()
     val nextCard = sessionQueue.getOrNull(1)
+
+    // Silently prefetch current card's primary sentence after a brief settle delay
+    LaunchedEffect(currentCard?.id) {
+        val card = currentCard ?: return@LaunchedEffect
+        val sentence = card.primarySentence?.text?.ifBlank { card.contextSentence } ?: card.contextSentence
+        if (sentence.isNotBlank()) {
+            delay(250L)
+            XWordApp.instance.prefetchAudio(sentence, isSentence = true)
+        }
+    }
 
     // Keep track of last valid stage label solely so the 150ms fade-out of the bottom
     // controls when transitioning to the empty state never flickers.
@@ -649,6 +663,7 @@ fun FlashcardHomeScreen(
                                     .clip(CircleShape)
                                     .background(colors.red.copy(alpha = 0.12f))
                                     .clickable(enabled = !isCardFlyingOut && currentCard != null) {
+                                        isCardFlyingOut = true
                                         pendingActionRating = ReviewRating.FORGOT
                                         pendingActionTick++
                                     },
@@ -687,6 +702,7 @@ fun FlashcardHomeScreen(
                                     .clip(CircleShape)
                                     .background(colors.green.copy(alpha = 0.13f))
                                     .clickable(enabled = !isCardFlyingOut && currentCard != null) {
+                                        isCardFlyingOut = true
                                         pendingActionRating = ReviewRating.GOOD
                                         pendingActionTick++
                                     },
@@ -766,21 +782,12 @@ private fun FlashcardFrontContent(
                 }
             }
 
-            Box(
-                modifier = Modifier
-                    .size(40.dp)
-                    .clip(CircleShape)
-                    .background(colors.accent.copy(alpha = 0.12f))
-                    .clickable { onSpeakWord(entry.word) },
-                contentAlignment = Alignment.Center
-            ) {
-                Image(
-                    imageVector = AppleIcons.Speaker,
-                    contentDescription = "播放发音",
-                    colorFilter = ColorFilter.tint(colors.accent),
-                    modifier = Modifier.size(20.dp)
-                )
-            }
+            WordSpeakCircleButton(
+                word = entry.word,
+                size = 40.dp,
+                iconSize = 20.dp,
+                onClick = { onSpeakWord(entry.word) }
+            )
         }
 
         Column(
@@ -827,18 +834,11 @@ private fun FlashcardFrontContent(
                             style = TextStyle(color = colors.accent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold),
                             modifier = Modifier.weight(1f)
                         )
-                        Box(
-                            modifier = Modifier
-                                .clip(Capsule())
-                                .background(colors.accent.copy(alpha = 0.12f))
-                                .clickable { onSpeakSentence(sentenceText) }
-                                .padding(horizontal = 9.dp, vertical = 3.5.dp)
-                        ) {
-                            BasicText(
-                                text = "朗读",
-                                style = TextStyle(color = colors.accent, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
-                            )
-                        }
+                        SentenceSpeakPill(
+                            text = sentenceText,
+                            idleLabel = "朗读",
+                            onClick = { onSpeakSentence(sentenceText) }
+                        )
                     }
                     Spacer(Modifier.height(8.dp))
                     BasicText(
@@ -901,21 +901,12 @@ private fun FlashcardBackContent(
                     )
                 }
             }
-            Box(
-                modifier = Modifier
-                    .size(38.dp)
-                    .clip(CircleShape)
-                    .background(colors.accent.copy(alpha = 0.12f))
-                    .clickable { onSpeakWord(entry.word) },
-                contentAlignment = Alignment.Center
-            ) {
-                Image(
-                    imageVector = AppleIcons.Speaker,
-                    contentDescription = "发音",
-                    colorFilter = ColorFilter.tint(colors.accent),
-                    modifier = Modifier.size(19.dp)
-                )
-            }
+            WordSpeakCircleButton(
+                word = entry.word,
+                size = 38.dp,
+                iconSize = 19.dp,
+                onClick = { onSpeakWord(entry.word) }
+            )
         }
 
         Spacer(Modifier.height(14.dp))

@@ -6,52 +6,113 @@ import android.media.MediaPlayer
 import android.os.Handler
 import android.os.Looper
 import android.speech.tts.TextToSpeech
-import android.util.Base64
+import android.speech.tts.UtteranceProgressListener
 import android.widget.Toast
-import com.xword.app.data.OnlineDictService
+import com.xword.app.data.NeuralVoice
 import com.xword.app.data.Prefs
-import com.xword.app.data.TtsProtocol
 import com.xword.app.data.TtsScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import org.json.JSONArray
-import org.json.JSONObject
-import java.io.BufferedReader
 import java.io.File
-import java.io.InputStreamReader
-import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Triple-engine English pronunciation player:
- * 1. Optional AI TTS (OpenAI /v1/audio/speech or Gemini native TTS) with local disk cache.
- *    Controlled by TtsScope (SENTENCE_ONLY recommended to save quota & eliminate robotic sentence voice).
- * 2. Default Youdao / Google Dictionary studio MP3 (instant for words & short phrases).
- * 3. Android system TextToSpeech fallback (offline & long sentences when AI TTS is disabled/unavailable).
+ * Commercial-grade, zero-config triple-tier English pronunciation player:
+ * 1. Free Microsoft Edge Neural TTS (natural human-like US/UK voices, unified across words & sentences).
+ * 2. Youdao / Google Dictionary studio MP3 (fast fallback for words/short phrases).
+ * 3. Android system TextToSpeech (offline fallback with real UtteranceProgressListener).
+ *
+ * Reliability guarantees:
+ * - Single-flight playback: rapid taps never queue duplicate synthesis jobs or overlap audio.
+ * - Toggle-to-stop: tapping the same currently loading/playing button stops it immediately.
+ * - Per-key in-flight network deduplication: silent prefetch and active user taps share one request.
+ * - Atomic temp-file writes with cacheLock and strict LRU disk cap enforcement.
+ * - Automatic emoji/URL/symbol speech sanitization so TTS never reads pictograph names aloud.
  */
 class WordAudioPlayer(context: Context) {
 
+    enum class PlaybackPhase {
+        IDLE,
+        LOADING,
+        PLAYING
+    }
+
+    data class AudioPlaybackState(
+        val phase: PlaybackPhase = PlaybackPhase.IDLE,
+        val activeKey: String = ""
+    ) {
+        fun isLoadingKey(rawText: String): Boolean =
+            phase == PlaybackPhase.LOADING && activeKey.isNotEmpty() && activeKey == normalizeKey(rawText)
+
+        fun isPlayingKey(rawText: String): Boolean =
+            phase == PlaybackPhase.PLAYING && activeKey.isNotEmpty() && activeKey == normalizeKey(rawText)
+
+        fun isActiveKey(rawText: String): Boolean =
+            phase != PlaybackPhase.IDLE && activeKey.isNotEmpty() && activeKey == normalizeKey(rawText)
+
+        companion object {
+            fun normalizeKey(rawText: String): String = rawText.trim()
+        }
+    }
+
+    data class AudioCacheStats(
+        val fileCount: Int,
+        val totalBytes: Long
+    ) {
+        fun formattedSize(): String = when {
+            totalBytes < 1024L -> "$totalBytes B"
+            totalBytes < 1024L * 1024L -> "%.1f KB".format(totalBytes / 1024.0)
+            else -> "%.1f MB".format(totalBytes / (1024.0 * 1024.0))
+        }
+    }
+
     private val appContext = context.applicationContext
     private val cacheDir = File(appContext.cacheDir, "audio_cache").apply { mkdirs() }
+    private val cacheLock = Any()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mainHandler = Handler(Looper.getMainLooper())
+
+    private val _playbackState = MutableStateFlow(AudioPlaybackState())
+    val playbackState: StateFlow<AudioPlaybackState> = _playbackState.asStateFlow()
+
+    private val activeToken = AtomicLong(0L)
+    @Volatile
+    private var currentSpeakJob: Job? = null
+    @Volatile
+    private var currentPrefetchJob: Job? = null
+
+    /** Deduplicates concurrent synthesis requests (e.g., prefetch + immediate user click). */
+    private val inFlightNeural = ConcurrentHashMap<String, Deferred<Result<File>>>()
 
     private var mediaPlayer: MediaPlayer? = null
     private var tts: TextToSpeech? = null
     @Volatile
     private var ttsReady = false
+    @Volatile
+    private var activeTtsUtteranceId: String? = null
+    @Volatile
+    private var activeTtsOnDone: (() -> Unit)? = null
 
     init {
+        cleanupStaleTmpFiles()
         try {
             tts = TextToSpeech(appContext) { status ->
                 if (status == TextToSpeech.SUCCESS) {
@@ -67,24 +128,50 @@ class WordAudioPlayer(context: Context) {
                     if (!ttsReady) {
                         ttsReady = true
                     }
+                    try {
+                        engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                            override fun onStart(utteranceId: String?) = Unit
+                            override fun onDone(utteranceId: String?) {
+                                handleTtsFinished(utteranceId)
+                            }
+
+                            @Deprecated("Deprecated in Java")
+                            override fun onError(utteranceId: String?) {
+                                handleTtsFinished(utteranceId)
+                            }
+
+                            override fun onError(utteranceId: String?, errorCode: Int) {
+                                handleTtsFinished(utteranceId)
+                            }
+                        })
+                    } catch (_: Throwable) {
+                    }
                 }
             }
         } catch (_: Throwable) {
         }
     }
 
-    data class AudioCacheStats(
-        val fileCount: Int,
-        val totalBytes: Long
-    ) {
-        fun formattedSize(): String = when {
-            totalBytes < 1024L -> "$totalBytes B"
-            totalBytes < 1024L * 1024L -> "%.1f KB".format(totalBytes / 1024.0)
-            else -> "%.1f MB".format(totalBytes / (1024.0 * 1024.0))
+    private fun handleTtsFinished(utteranceId: String?) {
+        if (utteranceId == null || utteranceId != activeTtsUtteranceId) return
+        val doneCb = activeTtsOnDone
+        activeTtsUtteranceId = null
+        activeTtsOnDone = null
+        mainHandler.post {
+            _playbackState.value = AudioPlaybackState()
+            doneCb?.invoke()
         }
     }
 
-    private val cacheLock = Any()
+    private fun cleanupStaleTmpFiles() {
+        scope.launch {
+            synchronized(cacheLock) {
+                cacheDir.listFiles()
+                    ?.filter { it.isFile && it.name.endsWith(".tmp") }
+                    ?.forEach { it.delete() }
+            }
+        }
+    }
 
     fun getCacheStats(): AudioCacheStats = synchronized(cacheLock) {
         val files = cacheDir.listFiles()?.filter { it.isFile && !it.name.endsWith(".tmp") }.orEmpty()
@@ -130,335 +217,286 @@ class WordAudioPlayer(context: Context) {
         }
     }
 
+    /**
+     * Immediately stops any active synthesis wait, MediaPlayer, or system TTS playback
+     * and resets global playback state to IDLE.
+     */
+    fun stop() {
+        activeToken.incrementAndGet()
+        currentSpeakJob?.cancel()
+        currentSpeakJob = null
+        activeTtsUtteranceId = null
+        activeTtsOnDone = null
+        _playbackState.value = AudioPlaybackState()
+        mainHandler.post {
+            stopMediaPlayer()
+            try {
+                tts?.stop()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    /**
+     * Speaks [rawText] (word or sentence).
+     * - If the exact same [rawText] is already loading or playing (and [toggleIfActive] is true),
+     *   stops playback immediately instead of stacking duplicate requests.
+     * - Automatically cancels any prior in-flight playback job before starting the new one.
+     */
     fun speak(
         rawText: String,
         isSentence: Boolean,
         prefs: Prefs,
+        toggleIfActive: Boolean = true,
         onStart: (() -> Unit)? = null,
         onDone: (() -> Unit)? = null
     ) {
-        val text = rawText.trim()
-        if (text.isEmpty()) return
+        val uiKey = AudioPlaybackState.normalizeKey(rawText)
+        if (uiKey.isEmpty()) return
 
-        mainHandler.post { onStart?.invoke() }
+        // Toggle-to-stop when user taps the currently loading/playing button again
+        val current = _playbackState.value
+        if (toggleIfActive && current.phase != PlaybackPhase.IDLE && current.activeKey == uiKey) {
+            stop()
+            return
+        }
 
-        val accentType = prefs.accentType
+        val spokenText = TextSanitizer.cleanForSpeech(rawText)
+        if (spokenText.isEmpty()) {
+            Toast.makeText(appContext, "没有可朗读的英文内容", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        // Cancel any previous playback immediately (single-flight guarantee)
+        val token = activeToken.incrementAndGet()
+        currentSpeakJob?.cancel()
+        activeTtsUtteranceId = null
+        activeTtsOnDone = null
+        mainHandler.post {
+            stopMediaPlayer()
+            try {
+                tts?.stop()
+            } catch (_: Throwable) {
+            }
+            onStart?.invoke()
+        }
+
+        _playbackState.value = AudioPlaybackState(PlaybackPhase.LOADING, uiKey)
+
+        val voice = NeuralVoice.fromShortName(prefs.neuralVoice)
+        val accentType = if (prefs.neuralTtsEnabled) voice.accentType else prefs.accentType
         val cacheLimitMb = prefs.audioCacheLimitMb
-        val useAi = prefs.isAiTtsConfigured() && (prefs.aiTtsScope == TtsScope.ALL.id || isSentence)
-        val ttsProtocol = TtsProtocol.fromId(prefs.aiTtsProtocol)
-        val ttsBase = prefs.effectiveTtsBaseUrl()
-        val ttsKey = prefs.effectiveTtsApiKey()
-        val ttsModel = prefs.aiTtsModel
-        val ttsVoice = prefs.aiTtsVoice
+        val useNeural = prefs.neuralTtsEnabled && (prefs.neuralTtsScope == TtsScope.ALL.id || isSentence)
 
-        scope.launch {
-            if (useAi) {
-                val aiFile = getOrSynthesizeAiAudio(
-                    text = text,
-                    protocol = ttsProtocol,
-                    baseUrl = ttsBase,
-                    apiKey = ttsKey,
-                    model = ttsModel,
-                    voice = ttsVoice,
-                    cacheLimitMb = cacheLimitMb
-                ).getOrNull()
-                if (aiFile != null && aiFile.exists() && aiFile.length() > 400L) {
+        currentSpeakJob = scope.launch {
+            try {
+                // Tier 1: Free Microsoft Edge Neural TTS (with in-flight deduplication)
+                if (useNeural) {
+                    val neuralFile = getOrSynthesizeNeuralAudio(spokenText, voice.shortName, cacheLimitMb).getOrNull()
+                    if (!isActive || activeToken.get() != token) return@launch
+                    if (neuralFile != null && neuralFile.exists() && neuralFile.length() > 400L) {
+                        withContext(Dispatchers.Main) {
+                            if (activeToken.get() != token) return@withContext
+                            _playbackState.value = AudioPlaybackState(PlaybackPhase.PLAYING, uiKey)
+                            if (playFile(neuralFile, token, onDone)) return@withContext
+                            fallbackDefaultOrTts(spokenText, accentType, cacheLimitMb, token, uiKey, onDone)
+                        }
+                        return@launch
+                    }
+                }
+
+                // Tier 2: Dictionary studio MP3 (words & short phrases)
+                if (!isSentence) {
+                    val cached = getOrDownloadDefaultAudio(spokenText, accentType, cacheLimitMb)
+                    if (!isActive || activeToken.get() != token) return@launch
+                    if (cached != null && cached.exists() && cached.length() > 400L) {
+                        withContext(Dispatchers.Main) {
+                            if (activeToken.get() != token) return@withContext
+                            _playbackState.value = AudioPlaybackState(PlaybackPhase.PLAYING, uiKey)
+                            if (playFile(cached, token, onDone)) return@withContext
+                            fallbackTts(spokenText, accentType, token, uiKey, onDone)
+                        }
+                        return@launch
+                    }
+                }
+
+                // Tier 3: System offline TTS fallback
+                if (!isActive || activeToken.get() != token) return@launch
+                withContext(Dispatchers.Main) {
+                    if (activeToken.get() != token) return@withContext
+                    fallbackTts(spokenText, accentType, token, uiKey, onDone)
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                if (activeToken.get() == token) {
                     withContext(Dispatchers.Main) {
-                        if (playFile(aiFile, onDone)) return@withContext
-                        fallbackDefaultOrTts(text, accentType, cacheLimitMb, onDone)
+                        if (activeToken.get() == token) {
+                            _playbackState.value = AudioPlaybackState()
+                            onDone?.invoke()
+                        }
                     }
-                    return@launch
-                }
-            }
-
-            // Default studio audio (Youdao / Google MP3)
-            val cached = getOrDownloadDefaultAudio(text, accentType, cacheLimitMb)
-            if (cached != null && cached.exists() && cached.length() > 400L) {
-                withContext(Dispatchers.Main) {
-                    val ok = playFile(cached, onDone)
-                    if (!ok) {
-                        fallbackTts(text, accentType, onDone)
-                    }
-                }
-            } else {
-                withContext(Dispatchers.Main) {
-                    fallbackTts(text, accentType, onDone)
                 }
             }
         }
-    }
-
-    private suspend fun fallbackDefaultOrTts(
-        text: String,
-        accentType: Int,
-        cacheLimitMb: Int,
-        onDone: (() -> Unit)?
-    ) {
-        val cached = withContext(Dispatchers.IO) { getOrDownloadDefaultAudio(text, accentType, cacheLimitMb) }
-        if (cached != null && cached.exists() && cached.length() > 400L) {
-            if (playFile(cached, onDone)) return
-        }
-        fallbackTts(text, accentType, onDone)
     }
 
     /**
-     * Tests AI TTS directly without silently falling back so the user sees exact latency or HTTP errors.
+     * Silently warms the local disk cache for [rawText] in the background (single-slot, cancellable).
+     * Never plays audio, never shows errors, and shares the same in-flight Deferred if the user
+     * taps "朗读" before prefetch finishes.
      */
-    suspend fun testAiTts(
+    fun prefetch(rawText: String, isSentence: Boolean, prefs: Prefs) {
+        if (!prefs.neuralTtsEnabled) return
+        if (!isSentence && prefs.neuralTtsScope != TtsScope.ALL.id) return
+
+        val spokenText = TextSanitizer.cleanForSpeech(rawText)
+        if (spokenText.isEmpty()) return
+
+        val voice = NeuralVoice.fromShortName(prefs.neuralVoice)
+        val cacheLimitMb = prefs.audioCacheLimitMb
+        val keyHash = neuralCacheKey(voice.shortName, spokenText)
+        val target = File(cacheDir, "$keyHash.mp3")
+        if (target.exists() && target.length() > 400L) return
+
+        currentPrefetchJob?.cancel()
+        currentPrefetchJob = scope.launch {
+            try {
+                getOrSynthesizeNeuralAudio(spokenText, voice.shortName, cacheLimitMb)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    /**
+     * Previews a specific built-in neural voice directly (used in PronunciationSubPage).
+     */
+    suspend fun previewNeuralVoice(
         sampleText: String,
-        protocol: TtsProtocol,
-        baseUrl: String,
-        apiKey: String,
-        model: String,
-        voice: String,
+        voice: NeuralVoice,
         cacheLimitMb: Int = 50
     ): Result<String> = withContext(Dispatchers.IO) {
-        if (baseUrl.isBlank() || apiKey.isBlank() || model.isBlank()) {
-            return@withContext Result.failure(IllegalArgumentException("请先完整填写接口地址、API Key 和 TTS 模型名称"))
-        }
+        val spoken = TextSanitizer.cleanForSpeech(sampleText)
+        if (spoken.isEmpty()) return@withContext Result.failure(IllegalArgumentException("试听文本为空"))
+
+        val token = activeToken.incrementAndGet()
+        currentSpeakJob?.cancel()
         val start = System.currentTimeMillis()
-        val fileRes = getOrSynthesizeAiAudio(sampleText.trim(), protocol, baseUrl, apiKey, model, voice, cacheLimitMb)
+        val fileRes = getOrSynthesizeNeuralAudio(spoken, voice.shortName, cacheLimitMb)
         val elapsed = System.currentTimeMillis() - start
         fileRes.fold(
             onSuccess = { file ->
-                withContext(Dispatchers.Main) {
-                    playFile(file, null)
+                if (activeToken.get() == token) {
+                    withContext(Dispatchers.Main) {
+                        if (activeToken.get() == token) {
+                            _playbackState.value = AudioPlaybackState(PlaybackPhase.PLAYING, sampleText.trim())
+                            playFile(file, token, null)
+                        }
+                    }
                 }
-                Result.success("试听成功 · ${elapsed}ms（已缓存本地）")
+                Result.success("播放成功 · ${voice.shortBadge}（${elapsed}ms，已缓存）")
             },
-            onFailure = { err -> Result.failure(err) }
+            onFailure = { err ->
+                Result.failure(RuntimeException("在线神经语音连接失败：${err.message ?: "请检查网络"}"))
+            }
         )
     }
 
-    private fun getOrSynthesizeAiAudio(
-        text: String,
-        protocol: TtsProtocol,
-        baseUrl: String,
-        apiKey: String,
-        model: String,
-        voice: String,
+    private suspend fun fallbackDefaultOrTts(
+        spokenText: String,
+        accentType: Int,
+        cacheLimitMb: Int,
+        token: Long,
+        uiKey: String,
+        onDone: (() -> Unit)?
+    ) {
+        val cached = withContext(Dispatchers.IO) { getOrDownloadDefaultAudio(spokenText, accentType, cacheLimitMb) }
+        if (activeToken.get() != token) return
+        if (cached != null && cached.exists() && cached.length() > 400L) {
+            _playbackState.value = AudioPlaybackState(PlaybackPhase.PLAYING, uiKey)
+            if (playFile(cached, token, onDone)) return
+        }
+        fallbackTts(spokenText, accentType, token, uiKey, onDone)
+    }
+
+    private fun neuralCacheKey(voiceShortName: String, spokenText: String): String =
+        sha1("edge_${voiceShortName}_$spokenText")
+
+    private suspend fun getOrSynthesizeNeuralAudio(
+        spokenText: String,
+        voiceShortName: String,
         cacheLimitMb: Int
     ): Result<File> {
-        val keyHash = sha1("aitts_${protocol.id}_${model.trim()}_${voice.trim()}_$text")
-        val cachedMp3 = File(cacheDir, "$keyHash.mp3")
-        val cachedWav = File(cacheDir, "$keyHash.wav")
-        if (cachedMp3.exists() && cachedMp3.length() > 400L) {
-            touchCacheFile(cachedMp3)
-            return Result.success(cachedMp3)
-        }
-        if (cachedWav.exists() && cachedWav.length() > 400L) {
-            touchCacheFile(cachedWav)
-            return Result.success(cachedWav)
+        val keyHash = neuralCacheKey(voiceShortName, spokenText)
+        val target = File(cacheDir, "$keyHash.mp3")
+        synchronized(cacheLock) {
+            if (target.exists() && target.length() > 400L) {
+                touchCacheFile(target)
+                return Result.success(target)
+            }
         }
 
-        val res = when (protocol) {
-            TtsProtocol.OPENAI -> synthesizeOpenAiTts(text, baseUrl, apiKey, model, voice, cachedMp3)
-            TtsProtocol.GEMINI -> synthesizeGeminiTts(text, baseUrl, apiKey, model, voice, keyHash)
+        // Deduplicate concurrent requests for the exact same (voice, text) key
+        val existing = inFlightNeural[keyHash]
+        if (existing != null && existing.isActive) {
+            return existing.await()
         }
-        if (res.isSuccess) {
-            enforceCacheLimit(cacheLimitMb)
+
+        val deferred = scope.async {
+            try {
+                val mp3Res = EdgeNeuralTtsClient.synthesizeMp3(spokenText, voiceShortName)
+                mp3Res.mapCatching { bytes ->
+                    writeCacheAtomically(keyHash, bytes, cacheLimitMb)
+                }
+            } finally {
+                inFlightNeural.remove(keyHash)
+            }
         }
-        return res
+        val raced = inFlightNeural.putIfAbsent(keyHash, deferred)
+        val activeDeferred = if (raced != null && raced.isActive) {
+            deferred.cancel()
+            raced
+        } else {
+            deferred
+        }
+        return activeDeferred.await()
     }
 
-    private fun synthesizeOpenAiTts(
-        text: String,
-        baseUrl: String,
-        apiKey: String,
-        model: String,
-        voice: String,
-        targetMp3: File
-    ): Result<File> {
-        var conn: HttpURLConnection? = null
-        return try {
-            val endpoint = "${OnlineDictService.normalizeOpenAiBase(baseUrl)}/audio/speech"
-            conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                connectTimeout = 10000
-                readTimeout = 25000
-                doOutput = true
-                setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-                setRequestProperty("Authorization", "Bearer ${apiKey.trim()}")
-            }
-            val payload = JSONObject().apply {
-                put("model", model.trim())
-                put("input", text)
-                put("voice", voice.trim().ifBlank { "alloy" })
-                put("response_format", "mp3")
-            }
-            OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(payload.toString()) }
-            val code = conn.responseCode
-            if (code !in 200..299) {
-                val errBody = conn.errorStream?.let { BufferedReader(InputStreamReader(it, Charsets.UTF_8)).use { r -> r.readText() } }.orEmpty()
-                return Result.failure(RuntimeException("OpenAI TTS 失败 ($code): ${errBody.take(140)}"))
-            }
-            val bytes = conn.inputStream.use { it.readBytes() }
-            if (bytes.size < 400) {
-                return Result.failure(RuntimeException("AI TTS 返回音频过短"))
-            }
-            val tmp = File(cacheDir, "${targetMp3.name}.tmp")
+    private fun writeCacheAtomically(keyHash: String, bytes: ByteArray, cacheLimitMb: Int): File {
+        val tmp = File(cacheDir, "$keyHash.${System.nanoTime()}.tmp")
+        val target = File(cacheDir, "$keyHash.mp3")
+        try {
             tmp.writeBytes(bytes)
-            if (targetMp3.exists()) targetMp3.delete()
-            tmp.renameTo(targetMp3)
-            Result.success(targetMp3)
-        } catch (e: Exception) {
-            Result.failure(e)
-        } finally {
-            conn?.disconnect()
-        }
-    }
-
-    private fun synthesizeGeminiTts(
-        text: String,
-        baseUrl: String,
-        apiKey: String,
-        model: String,
-        voice: String,
-        keyHash: String
-    ): Result<File> {
-        var conn: HttpURLConnection? = null
-        return try {
-            val encodedModel = URLEncoder.encode(model.trim().removePrefix("models/"), "UTF-8")
-            val endpoint = "${OnlineDictService.normalizeGeminiBase(baseUrl)}/models/$encodedModel:generateContent"
-            conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                connectTimeout = 10000
-                readTimeout = 30000
-                doOutput = true
-                setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-                setRequestProperty("x-goog-api-key", apiKey.trim())
-            }
-            val genConfig = JSONObject().apply {
-                put("responseModalities", JSONArray().put("AUDIO"))
-                val cleanVoice = voice.trim()
-                if (cleanVoice.isNotEmpty()) {
-                    put("speechConfig", JSONObject().apply {
-                        put("voiceConfig", JSONObject().apply {
-                            put("prebuiltVoiceConfig", JSONObject().apply {
-                                put("voiceName", cleanVoice)
-                            })
-                        })
-                    })
+            synchronized(cacheLock) {
+                if (target.exists()) target.delete()
+                if (!tmp.renameTo(target)) {
+                    target.writeBytes(bytes)
+                    tmp.delete()
                 }
             }
-            val payload = JSONObject().apply {
-                put("contents", JSONArray().apply {
-                    put(JSONObject().apply {
-                        put("parts", JSONArray().apply {
-                            put(JSONObject().apply { put("text", text) })
-                        })
-                    })
-                })
-                put("generationConfig", genConfig)
-            }
-            OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(payload.toString()) }
-            val code = conn.responseCode
-            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val respText = stream?.let { BufferedReader(InputStreamReader(it, Charsets.UTF_8)).use { r -> r.readText() } }.orEmpty()
-            if (code !in 200..299) {
-                return Result.failure(RuntimeException("Gemini TTS 失败 ($code): ${respText.take(140)}"))
-            }
-
-            val parts = JSONObject(respText)
-                .optJSONArray("candidates")
-                ?.optJSONObject(0)
-                ?.optJSONObject("content")
-                ?.optJSONArray("parts")
-            var b64Data = ""
-            var mimeType = ""
-            if (parts != null) {
-                for (i in 0 until parts.length()) {
-                    val inline = parts.optJSONObject(i)?.optJSONObject("inlineData") ?: continue
-                    val d = inline.optString("data")
-                    if (d.isNotEmpty()) {
-                        b64Data = d
-                        mimeType = inline.optString("mimeType")
-                        break
-                    }
-                }
-            }
-            if (b64Data.isEmpty()) {
-                return Result.failure(RuntimeException("Gemini TTS 未返回音频数据"))
-            }
-
-            val decoded = Base64.decode(b64Data, Base64.DEFAULT)
-            val isRiff = decoded.size >= 4 &&
-                decoded[0] == 'R'.code.toByte() &&
-                decoded[1] == 'I'.code.toByte() &&
-                decoded[2] == 'F'.code.toByte() &&
-                decoded[3] == 'F'.code.toByte()
-            val isMp3 = mimeType.contains("mpeg", ignoreCase = true) || mimeType.contains("mp3", ignoreCase = true)
-
-            val outFile: File
-            val finalBytes: ByteArray
-            when {
-                isRiff -> {
-                    outFile = File(cacheDir, "$keyHash.wav")
-                    finalBytes = decoded
-                }
-                isMp3 -> {
-                    outFile = File(cacheDir, "$keyHash.mp3")
-                    finalBytes = decoded
-                }
-                else -> {
-                    val rateMatch = Regex("rate=(\\d+)").find(mimeType)
-                    val sampleRate = rateMatch?.groupValues?.get(1)?.toIntOrNull() ?: 24000
-                    outFile = File(cacheDir, "$keyHash.wav")
-                    finalBytes = wrapPcmAsWav(decoded, sampleRate = sampleRate, channels = 1, bitsPerSample = 16)
-                }
-            }
-
-            val tmp = File(cacheDir, "${outFile.name}.tmp")
-            tmp.writeBytes(finalBytes)
-            if (outFile.exists()) outFile.delete()
-            tmp.renameTo(outFile)
-            Result.success(outFile)
-        } catch (e: Exception) {
-            Result.failure(e)
-        } finally {
-            conn?.disconnect()
-        }
-    }
-
-    private fun wrapPcmAsWav(
-        pcmData: ByteArray,
-        sampleRate: Int,
-        channels: Int,
-        bitsPerSample: Int
-    ): ByteArray {
-        val byteRate = sampleRate * channels * bitsPerSample / 8
-        val blockAlign = channels * bitsPerSample / 8
-        val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN).apply {
-            put("RIFF".toByteArray(Charsets.US_ASCII))
-            putInt(36 + pcmData.size)
-            put("WAVE".toByteArray(Charsets.US_ASCII))
-            put("fmt ".toByteArray(Charsets.US_ASCII))
-            putInt(16) // PCM chunk size
-            putShort(1.toShort()) // AudioFormat PCM
-            putShort(channels.toShort())
-            putInt(sampleRate)
-            putInt(byteRate)
-            putShort(blockAlign.toShort())
-            putShort(bitsPerSample.toShort())
-            put("data".toByteArray(Charsets.US_ASCII))
-            putInt(pcmData.size)
-        }.array()
-        return header + pcmData
-    }
-
-    private fun getOrDownloadDefaultAudio(text: String, accentType: Int, cacheLimitMb: Int): File? {
-        val key = sha1("${accentType}_${text.lowercase(Locale.ROOT)}")
-        val target = File(cacheDir, "$key.mp3")
-        if (target.exists() && target.length() > 400L) {
-            touchCacheFile(target)
+            enforceCacheLimit(cacheLimitMb)
             return target
+        } catch (t: Throwable) {
+            tmp.delete()
+            throw t
+        }
+    }
+
+    private fun getOrDownloadDefaultAudio(spokenText: String, accentType: Int, cacheLimitMb: Int): File? {
+        val key = sha1("${accentType}_${spokenText.lowercase(Locale.ROOT)}")
+        val target = File(cacheDir, "$key.mp3")
+        synchronized(cacheLock) {
+            if (target.exists() && target.length() > 400L) {
+                touchCacheFile(target)
+                return target
+            }
         }
 
-        val encoded = URLEncoder.encode(text, "UTF-8")
+        val encoded = URLEncoder.encode(spokenText, "UTF-8")
         val urls = buildList {
             add("https://dict.youdao.com/dictvoice?audio=$encoded&type=$accentType")
-            if (!text.contains(' ') && text.all { it.isLetter() || it == '-' }) {
-                val w = text.lowercase(Locale.ROOT)
+            if (!spokenText.contains(' ') && spokenText.all { it.isLetter() || it == '-' }) {
+                val w = spokenText.lowercase(Locale.ROOT)
                 val suffix = if (accentType == 1) "gb" else "us"
                 add("https://ssl.gstatic.com/dictionary/static/sounds/20200429/${w}--_${suffix}_1.mp3")
             }
@@ -475,14 +513,9 @@ class WordAudioPlayer(context: Context) {
                     setRequestProperty("User-Agent", "Mozilla/5.0 (Android) XWord/0.4")
                 }
                 if (conn.responseCode in 200..299) {
-                    val bytes = conn.inputStream.use { it.readBytes() }
-                    if (bytes.size > 400) {
-                        val tmp = File(cacheDir, "$key.tmp")
-                        tmp.writeBytes(bytes)
-                        if (target.exists()) target.delete()
-                        tmp.renameTo(target)
-                        enforceCacheLimit(cacheLimitMb)
-                        return target
+                    val bytes = conn.inputStream.use { readBoundedBytes(it, maxBytes = 2 * 1024 * 1024) }
+                    if (bytes != null && bytes.size > 400) {
+                        return writeCacheAtomically(key, bytes, cacheLimitMb)
                     }
                 }
             } catch (_: Throwable) {
@@ -493,7 +526,21 @@ class WordAudioPlayer(context: Context) {
         return null
     }
 
-    private fun playFile(file: File, onDone: (() -> Unit)?): Boolean {
+    private fun readBoundedBytes(input: java.io.InputStream, maxBytes: Int): ByteArray? {
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var total = 0
+        while (true) {
+            val n = input.read(buf)
+            if (n <= 0) break
+            total += n
+            if (total > maxBytes) return null
+            out.write(buf, 0, n)
+        }
+        return out.toByteArray()
+    }
+
+    private fun playFile(file: File, token: Long, onDone: (() -> Unit)?): Boolean {
         return try {
             stopMediaPlayer()
             val mp = MediaPlayer().apply {
@@ -506,10 +553,16 @@ class WordAudioPlayer(context: Context) {
                 setDataSource(file.absolutePath)
                 setOnCompletionListener {
                     stopMediaPlayer()
+                    if (activeToken.get() == token) {
+                        _playbackState.value = AudioPlaybackState()
+                    }
                     onDone?.invoke()
                 }
                 setOnErrorListener { _, _, _ ->
                     stopMediaPlayer()
+                    if (activeToken.get() == token) {
+                        _playbackState.value = AudioPlaybackState()
+                    }
                     onDone?.invoke()
                     true
                 }
@@ -524,18 +577,32 @@ class WordAudioPlayer(context: Context) {
         }
     }
 
-    private fun fallbackTts(text: String, accentType: Int, onDone: (() -> Unit)?) {
+    private fun fallbackTts(
+        spokenText: String,
+        accentType: Int,
+        token: Long,
+        uiKey: String,
+        onDone: (() -> Unit)?
+    ) {
         val engine = tts
         if (engine != null && ttsReady) {
             try {
                 engine.language = if (accentType == 1) Locale.UK else Locale.US
             } catch (_: Throwable) {
             }
-            val code = engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, "xword_${System.nanoTime()}")
+            val uttId = "xword_${token}_${System.nanoTime()}"
+            activeTtsUtteranceId = uttId
+            activeTtsOnDone = onDone
+            _playbackState.value = AudioPlaybackState(PlaybackPhase.PLAYING, uiKey)
+            val code = engine.speak(spokenText, TextToSpeech.QUEUE_FLUSH, null, uttId)
             if (code == TextToSpeech.SUCCESS) {
-                mainHandler.postDelayed({ onDone?.invoke() }, 900L)
                 return
             }
+            activeTtsUtteranceId = null
+            activeTtsOnDone = null
+        }
+        if (activeToken.get() == token) {
+            _playbackState.value = AudioPlaybackState()
         }
         onDone?.invoke()
         Toast.makeText(appContext, "发音失败：请检查网络连接或安装系统英语语音包", Toast.LENGTH_SHORT).show()
@@ -554,8 +621,9 @@ class WordAudioPlayer(context: Context) {
     }
 
     fun shutdown() {
+        stop()
+        currentPrefetchJob?.cancel()
         scope.cancel()
-        mainHandler.post { stopMediaPlayer() }
         try {
             tts?.stop()
             tts?.shutdown()

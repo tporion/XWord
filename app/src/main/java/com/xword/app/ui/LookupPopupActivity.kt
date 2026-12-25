@@ -4,11 +4,18 @@ import android.content.Intent
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.PredictiveBackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -26,7 +33,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.verticalScroll
@@ -43,9 +49,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.kyant.shapes.Capsule
@@ -57,8 +68,14 @@ import com.xword.app.data.OnlineDictService
 import com.xword.app.ui.apple.AppleIcons
 import com.xword.app.ui.apple.AppleTheme
 import com.xword.app.ui.apple.AppleThemeRoot
+import com.xword.app.ui.apple.SentenceSpeakPill
+import com.xword.app.ui.apple.WordSpeakCircleButton
 import com.xword.app.util.ComposeHighlightUtil
+import com.xword.app.util.TextSanitizer
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -88,25 +105,37 @@ class LookupPopupActivity : ComponentActivity() {
                         request = req,
                         onSpeak = { text, isSentence -> XWordApp.instance.speakWord(text, isSentence = isSentence) },
                         onSwitchWordInSameContext = { nextWord ->
-                            requestState.value = LookupRequest(
-                                word = nextWord,
-                                context = req.context,
-                                author = req.author,
-                                captureSource = "同句速查",
-                                requestId = nextReqId++
-                            )
+                            val cleanNext = XWordApp.instance.offlineDict.cleanQuery(nextWord)
+                            if (cleanNext.isNotEmpty() && !cleanNext.equals(req.word, ignoreCase = true)) {
+                                requestState.value = LookupRequest(
+                                    word = cleanNext,
+                                    context = req.context,
+                                    author = req.author,
+                                    captureSource = "例句点词",
+                                    requestId = nextReqId++
+                                )
+                            }
                         },
                         onOpenVocab = {
+                            XWordApp.instance.stopAudio()
                             startActivity(Intent(this, MainActivity::class.java).apply {
                                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
                             })
                             finish()
                         },
-                        onDismiss = { finish() }
+                        onDismiss = {
+                            XWordApp.instance.stopAudio()
+                            finish()
+                        }
                     )
                 }
             }
         }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        XWordApp.instance.stopAudio()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -132,6 +161,9 @@ class LookupPopupActivity : ComponentActivity() {
             return
         }
 
+        val rawContext = intent.getStringExtra("context").orEmpty()
+        val cleanContext = TextSanitizer.cleanSentence(rawContext)
+
         val fallbackSource = when (intent.action) {
             Intent.ACTION_PROCESS_TEXT -> "系统 PROCESS_TEXT（无原句）"
             Intent.ACTION_SEND -> "系统分享"
@@ -140,7 +172,7 @@ class LookupPopupActivity : ComponentActivity() {
 
         requestState.value = LookupRequest(
             word = cleaned,
-            context = intent.getStringExtra("context")?.trim().orEmpty(),
+            context = cleanContext,
             author = intent.getStringExtra("author")?.trim().orEmpty(),
             captureSource = fallbackSource,
             requestId = nextReqId++
@@ -161,22 +193,20 @@ private fun AppleLookupPopupSheet(
     val app = XWordApp.instance
     val colors = AppleTheme.colors
 
-    var entry by remember(request.requestId) { mutableStateOf<DictEntry?>(null) }
-    var metaText by remember(request.requestId) { mutableStateOf("查询中...") }
-    var isSaved by remember(request.requestId) { mutableStateOf(false) }
-    var lookupCount by remember(request.requestId) { mutableIntStateOf(0) }
-    var linkedSiblings by remember(request.requestId) { mutableStateOf<List<LinkedWordBrief>>(emptyList()) }
-    var detectedPhrases by remember(request.requestId) { mutableStateOf<List<String>>(emptyList()) }
-    var aiNote by remember(request.requestId) { mutableStateOf("") }
-    var aiLoading by remember(request.requestId) { mutableStateOf(false) }
+    // Retain state across same-sentence word switches so the sheet NEVER flashes empty or jumps vertically
+    var entry by remember { mutableStateOf<DictEntry?>(null) }
+    var metaText by remember { mutableStateOf("查询中...") }
+    var isSaved by remember { mutableStateOf(false) }
+    var lookupCount by remember { mutableIntStateOf(0) }
+    var linkedSiblings by remember { mutableStateOf<List<LinkedWordBrief>>(emptyList()) }
+    var detectedPhrases by remember { mutableStateOf<List<String>>(emptyList()) }
+    var aiNote by remember { mutableStateOf("") }
+    var aiLoading by remember { mutableStateOf(false) }
+    var aiJob by remember { mutableStateOf<Job?>(null) }
+    var savingToggle by remember(request.requestId) { mutableStateOf(false) }
 
-    val tappableContextWords = remember(request.context, request.word) {
-        if (request.context.isNotBlank()) {
-            ComposeHighlightUtil.extractTappableWords(request.context, request.word)
-        } else {
-            emptyList()
-        }
-    }
+    val defScrollState = rememberScrollState()
+    val sentenceScrollState = rememberScrollState()
 
     fun triggerAiExplain(silentIfPresent: Boolean = false) {
         if (!app.prefs.isAiConfigured()) {
@@ -186,16 +216,21 @@ private fun AppleLookupPopupSheet(
             return
         }
         if (silentIfPresent && aiNote.isNotBlank()) return
+        aiJob?.cancel()
+        val targetWord = request.word
+        val targetContext = request.context
+        val targetReqId = request.requestId
         aiLoading = true
         aiNote = "正在结合推文语境分析..."
-        scope.launch {
-            val res = OnlineDictService.explainInContext(request.word, request.context, app.prefs)
+        aiJob = scope.launch {
+            val res = OnlineDictService.explainInContext(targetWord, targetContext, app.prefs)
+            if (request.requestId != targetReqId) return@launch
             aiLoading = false
             res.onSuccess { text ->
                 aiNote = text
                 if (isSaved) {
                     withContext(Dispatchers.IO) {
-                        app.vocabRepo.updateAiNote(request.word, text)
+                        app.vocabRepo.updateAiNote(targetWord, text)
                     }
                 }
             }.onFailure { err ->
@@ -204,7 +239,19 @@ private fun AppleLookupPopupSheet(
         }
     }
 
+    // Silently prefetch sentence audio 250ms after popup opens so tapping "朗读例句" is instant
+    LaunchedEffect(request.context) {
+        if (request.context.isNotBlank()) {
+            delay(250L)
+            app.prefetchAudio(request.context, isSentence = true)
+        }
+    }
+
     LaunchedEffect(request.requestId) {
+        aiJob?.cancel()
+        aiLoading = false
+        defScrollState.scrollTo(0)
+
         if (app.prefs.autoSpeakOnLookup) {
             onSpeak(request.word, false)
         }
@@ -218,7 +265,6 @@ private fun AppleLookupPopupSheet(
             }
             d to p
         }
-        detectedPhrases = phrases
 
         val resolved = if (offline != null) {
             offline
@@ -230,7 +276,6 @@ private fun AppleLookupPopupSheet(
                 source = "未收录"
             )
         }
-        entry = resolved
 
         val (vocab, siblings) = withContext(Dispatchers.IO) {
             val v = if (app.prefs.autoSaveOnLookup) {
@@ -253,18 +298,20 @@ private fun AppleLookupPopupSheet(
             v to sib
         }
 
+        // Apply all state updates atomically in one composition pass (zero flicker!)
+        entry = resolved
+        detectedPhrases = phrases
         linkedSiblings = siblings
         if (vocab != null) {
             isSaved = true
             lookupCount = vocab.lookupCount
             metaText = "${resolved.source} · 第 ${vocab.lookupCount} 次查询"
-            if (vocab.aiNote.isNotBlank()) {
-                aiNote = vocab.aiNote
-            }
+            aiNote = vocab.aiNote
         } else {
             isSaved = false
             lookupCount = 0
             metaText = resolved.source
+            aiNote = ""
         }
 
         if (app.prefs.aiAutoExplain && app.prefs.isAiConfigured() && request.context.isNotBlank()) {
@@ -272,9 +319,35 @@ private fun AppleLookupPopupSheet(
         }
     }
 
-    val savedLowerSet = remember(linkedSiblings) {
-        linkedSiblings.map { it.word.lowercase() }.toSet()
+    val density = LocalDensity.current
+    val backProgress = remember { Animatable(0f) }
+    val maxSheetDropPx = with(density) { 120.dp.toPx() }
+
+    PredictiveBackHandler(enabled = true) { backEvents ->
+        try {
+            backEvents.collect { event ->
+                backProgress.snapTo(event.progress.coerceIn(0f, 1f))
+            }
+            backProgress.animateTo(1f, tween(130))
+            onDismiss()
+        } catch (ce: CancellationException) {
+            scope.launch {
+                backProgress.animateTo(0f, spring(dampingRatio = 0.84f, stiffness = 420f))
+            }
+            throw ce
+        }
     }
+
+    val bp = backProgress.value.coerceIn(0f, 1f)
+    val hasContext = request.context.isNotBlank()
+
+    // Lock the definition zone height when a sentence is shown so tapping different words inside
+    // the sentence NEVER shifts the sentence box vertically under the user's finger!
+    val lockedDefZoneHeight by animateDpAsState(
+        targetValue = if (aiNote.isNotBlank()) 218.dp else 156.dp,
+        animationSpec = tween(180),
+        label = "popup_def_height"
+    )
 
     Box(
         modifier = Modifier
@@ -289,6 +362,13 @@ private fun AppleLookupPopupSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .graphicsLayer {
+                    val scale = 1f - 0.045f * bp
+                    scaleX = scale
+                    scaleY = scale
+                    translationY = maxSheetDropPx * bp
+                    alpha = (1f - 0.35f * bp).coerceIn(0f, 1f)
+                }
                 .clip(RoundedCornerShape(topStart = 30.dp, topEnd = 30.dp))
                 .background(colors.elevatedCard)
                 .clickable(
@@ -311,12 +391,15 @@ private fun AppleLookupPopupSheet(
 
             Spacer(Modifier.height(14.dp))
 
+            // Word Header Row (Fixed height regardless of word definition)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 BasicText(
                     text = request.word,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     style = TextStyle(
                         color = colors.label,
                         fontSize = 26.sp,
@@ -326,21 +409,14 @@ private fun AppleLookupPopupSheet(
                     modifier = Modifier.weight(1f)
                 )
 
-                Box(
-                    modifier = Modifier
-                        .size(38.dp)
-                        .clip(CircleShape)
-                        .background(colors.accent.copy(alpha = 0.12f))
-                        .clickable { onSpeak(request.word, false) },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Image(
-                        imageVector = AppleIcons.Speaker,
-                        contentDescription = "播放发音",
-                        colorFilter = ColorFilter.tint(colors.accent),
-                        modifier = Modifier.size(19.dp)
-                    )
-                }
+                Spacer(Modifier.width(8.dp))
+
+                WordSpeakCircleButton(
+                    word = request.word,
+                    size = 38.dp,
+                    iconSize = 19.dp,
+                    onClick = { onSpeak(request.word, false) }
+                )
 
                 Spacer(Modifier.width(8.dp))
 
@@ -351,29 +427,55 @@ private fun AppleLookupPopupSheet(
                             if (isSaved) colors.green.copy(alpha = 0.15f)
                             else colors.accent.copy(alpha = 0.14f)
                         )
-                        .clickable {
+                        .clickable(enabled = !savingToggle) {
+                            val targetReqId = request.requestId
+                            val targetWord = request.word
+                            val targetContext = request.context
+                            val targetAuthor = request.author
+                            val targetEntry = entry
+                            val wasSaved = isSaved
+                            savingToggle = true
                             scope.launch {
-                                if (isSaved) {
-                                    withContext(Dispatchers.IO) {
-                                        app.vocabRepo.deleteByWord(request.word)
+                                try {
+                                    if (wasSaved) {
+                                        withContext(Dispatchers.IO) {
+                                            app.vocabRepo.deleteByWord(targetWord)
+                                        }
+                                        if (request.requestId == targetReqId) {
+                                            isSaved = false
+                                            linkedSiblings = linkedSiblings.filterNot {
+                                                it.word.equals(targetWord, ignoreCase = true)
+                                            }
+                                            Toast.makeText(context, "已从词本移除", Toast.LENGTH_SHORT).show()
+                                        }
+                                    } else {
+                                        val e = targetEntry ?: DictEntry(word = targetWord)
+                                        val saved = withContext(Dispatchers.IO) {
+                                            app.vocabRepo.upsertLookup(
+                                                word = targetWord,
+                                                phonetic = e.phonetic,
+                                                translation = e.translation,
+                                                tags = e.tags.joinToString(" "),
+                                                contextSentence = targetContext,
+                                                author = targetAuthor
+                                            )
+                                        }
+                                        val sib = if (targetContext.isNotBlank()) {
+                                            withContext(Dispatchers.IO) {
+                                                app.vocabRepo.getLinkedWordsForSentenceText(targetContext)
+                                            }
+                                        } else emptyList()
+                                        if (request.requestId == targetReqId) {
+                                            isSaved = true
+                                            lookupCount = saved.lookupCount
+                                            linkedSiblings = sib
+                                            Toast.makeText(context, "已保存到词本", Toast.LENGTH_SHORT).show()
+                                        }
                                     }
-                                    isSaved = false
-                                    Toast.makeText(context, "已从词本移除", Toast.LENGTH_SHORT).show()
-                                } else {
-                                    val e = entry ?: DictEntry(word = request.word)
-                                    val saved = withContext(Dispatchers.IO) {
-                                        app.vocabRepo.upsertLookup(
-                                            word = request.word,
-                                            phonetic = e.phonetic,
-                                            translation = e.translation,
-                                            tags = e.tags.joinToString(" "),
-                                            contextSentence = request.context,
-                                            author = request.author
-                                        )
+                                } finally {
+                                    if (request.requestId == targetReqId) {
+                                        savingToggle = false
                                     }
-                                    isSaved = true
-                                    lookupCount = saved.lookupCount
-                                    Toast.makeText(context, "已保存到词本", Toast.LENGTH_SHORT).show()
                                 }
                             }
                         }
@@ -390,6 +492,7 @@ private fun AppleLookupPopupSheet(
                 }
             }
 
+            // Phonetic + Meta Line (Fixed single line)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -400,112 +503,135 @@ private fun AppleLookupPopupSheet(
                 if (phonetic.isNotBlank()) {
                     BasicText(
                         text = "/$phonetic/",
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                         style = TextStyle(color = colors.accent, fontSize = 14.sp, fontWeight = FontWeight.Medium)
                     )
                     Spacer(Modifier.width(10.dp))
                 }
                 BasicText(
                     text = metaText,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     style = TextStyle(color = colors.secondaryLabel, fontSize = 12.sp)
                 )
             }
 
-            val tags = entry?.tags.orEmpty()
-            if (tags.isNotEmpty()) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 10.dp)
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    tags.forEach { tag ->
-                        val isXHot = tag == "X高频"
-                        Box(
-                            modifier = Modifier
-                                .clip(Capsule())
-                                .background(if (isXHot) colors.accent.copy(alpha = 0.14f) else colors.secondaryFill)
-                                .padding(horizontal = 9.dp, vertical = 3.5.dp)
-                        ) {
-                            BasicText(
-                                text = tag,
-                                style = TextStyle(
-                                    color = if (isXHot) colors.accent else colors.secondaryLabel,
-                                    fontSize = 11.sp,
-                                    fontWeight = if (isXHot) FontWeight.SemiBold else FontWeight.Medium
-                                )
-                            )
-                        }
-                    }
-                }
-            }
+            Spacer(Modifier.height(10.dp))
 
-            // Smart contextual phrase suggestions (e.g., selected "go" in "go out" -> one-tap switch)
-            if (detectedPhrases.isNotEmpty()) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 9.dp)
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    BasicText(
-                        text = "识别短语",
-                        style = TextStyle(
-                            color = colors.secondaryLabel,
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.Medium
-                        )
-                    )
-                    detectedPhrases.forEach { phrase ->
-                        Box(
-                            modifier = Modifier
-                                .clip(Capsule())
-                                .background(colors.accent.copy(alpha = 0.12f))
-                                .clickable {
-                                    // If user just selected a partial single word (e.g. "go") and
-                                    // switches directly to its detected phrase ("go out"), clean up
-                                    // the accidental 1st-time single-word save so wordbook stays tidy.
-                                    if (isSaved && lookupCount <= 1 && !request.word.contains(' ')) {
-                                        scope.launch {
-                                            withContext(Dispatchers.IO) {
-                                                app.vocabRepo.deleteByWord(request.word)
-                                            }
-                                            onSwitchWordInSameContext(phrase)
-                                        }
-                                    } else {
-                                        onSwitchWordInSameContext(phrase)
-                                    }
-                                }
-                                .padding(horizontal = 10.dp, vertical = 4.5.dp)
-                        ) {
-                            BasicText(
-                                text = "切换查「$phrase」",
-                                style = TextStyle(
-                                    color = colors.accent,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                            )
-                        }
-                    }
-                }
+            // Zone 1: Scrollable Definition / Tags / Phrases / AI Note (Locked height when sentence present)
+            val defZoneModifier = if (hasContext) {
+                Modifier
+                    .fillMaxWidth()
+                    .height(lockedDefZoneHeight)
+                    .verticalScroll(defScrollState)
+            } else {
+                Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 110.dp, max = 320.dp)
+                    .animateContentSize()
+                    .verticalScroll(defScrollState)
             }
 
             Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 12.dp)
-                    .heightIn(max = 370.dp)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                modifier = defZoneModifier,
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                val tags = entry?.tags.orEmpty()
+                if (tags.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        tags.forEach { tag ->
+                            val isXHot = tag == "X高频"
+                            Box(
+                                modifier = Modifier
+                                    .clip(Capsule())
+                                    .background(if (isXHot) colors.accent.copy(alpha = 0.14f) else colors.secondaryFill)
+                                    .padding(horizontal = 9.dp, vertical = 3.dp)
+                            ) {
+                                BasicText(
+                                    text = tag,
+                                    style = TextStyle(
+                                        color = if (isXHot) colors.accent else colors.secondaryLabel,
+                                        fontSize = 11.sp,
+                                        fontWeight = if (isXHot) FontWeight.SemiBold else FontWeight.Medium
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Smart contextual phrase suggestions (e.g., selected "go" in "go out" -> one-tap switch)
+                if (detectedPhrases.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        BasicText(
+                            text = "识别短语",
+                            style = TextStyle(
+                                color = colors.secondaryLabel,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        )
+                        detectedPhrases.forEach { phrase ->
+                            Box(
+                                modifier = Modifier
+                                    .clip(Capsule())
+                                    .background(colors.accent.copy(alpha = 0.12f))
+                                    .clickable {
+                                        if (savingToggle) return@clickable
+                                        val targetWord = request.word
+                                        val targetReqId = request.requestId
+                                        if (isSaved && lookupCount <= 1 && !targetWord.contains(' ')) {
+                                            savingToggle = true
+                                            scope.launch {
+                                                try {
+                                                    withContext(Dispatchers.IO) {
+                                                        app.vocabRepo.deleteByWord(targetWord)
+                                                    }
+                                                    if (request.requestId == targetReqId) {
+                                                        onSwitchWordInSameContext(phrase)
+                                                    }
+                                                } finally {
+                                                    if (request.requestId == targetReqId) {
+                                                        savingToggle = false
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            onSwitchWordInSameContext(phrase)
+                                        }
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 4.dp)
+                            ) {
+                                BasicText(
+                                    text = "切换查「$phrase」",
+                                    style = TextStyle(
+                                        color = colors.accent,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+
                 val translation = entry?.translation.orEmpty()
                 if (translation.isNotBlank()) {
                     BasicText(
                         text = translation,
-                        style = TextStyle(color = colors.label, fontSize = 15.5.sp, lineHeight = 23.sp)
+                        style = TextStyle(color = colors.label, fontSize = 15.5.sp, lineHeight = 22.5.sp)
                     )
                 }
 
@@ -517,99 +643,13 @@ private fun AppleLookupPopupSheet(
                     )
                 }
 
-                if (request.context.isNotBlank()) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedRectangle(18.dp))
-                            .background(colors.contextTint)
-                            .padding(14.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            BasicText(
-                                text = "例句",
-                                style = TextStyle(color = colors.accent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold),
-                                modifier = Modifier.weight(1f)
-                            )
-                            Box(
-                                modifier = Modifier
-                                    .clip(Capsule())
-                                    .background(colors.accent.copy(alpha = 0.12f))
-                                    .clickable { onSpeak(request.context, true) }
-                                    .padding(horizontal = 8.dp, vertical = 3.dp)
-                            ) {
-                                BasicText(
-                                    text = "朗读例句",
-                                    style = TextStyle(color = colors.accent, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                                )
-                            }
-                        }
-
-                        Spacer(Modifier.height(7.dp))
-
-                        BasicText(
-                            text = ComposeHighlightUtil.highlightPrimaryAndSiblings(
-                                sentence = request.context,
-                                primaryWord = request.word,
-                                siblingWords = linkedSiblings.map { it.word },
-                                primaryColor = colors.accent,
-                                primaryBg = colors.accent.copy(alpha = 0.16f),
-                                siblingColor = colors.orange,
-                                siblingBg = colors.orange.copy(alpha = 0.14f)
-                            ),
-                            style = TextStyle(color = colors.label, fontSize = 14.sp, lineHeight = 21.sp)
-                        )
-
-                        if (tappableContextWords.isNotEmpty()) {
-                            Spacer(Modifier.height(10.dp))
-                            BasicText(
-                                text = "同句还有生词？轻点直接查并关联到本句：",
-                                style = TextStyle(color = colors.secondaryLabel, fontSize = 11.sp)
-                            )
-                            Spacer(Modifier.height(6.dp))
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .horizontalScroll(rememberScrollState()),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                tappableContextWords.forEach { token ->
-                                    val alreadySaved = token.lowercase() in savedLowerSet
-                                    Box(
-                                        modifier = Modifier
-                                            .clip(Capsule())
-                                            .background(
-                                                if (alreadySaved) colors.orange.copy(alpha = 0.18f)
-                                                else colors.card.copy(alpha = 0.85f)
-                                            )
-                                            .clickable { onSwitchWordInSameContext(token) }
-                                            .padding(horizontal = 10.dp, vertical = 4.5.dp)
-                                    ) {
-                                        BasicText(
-                                            text = if (alreadySaved) "✓ $token" else token,
-                                            style = TextStyle(
-                                                color = if (alreadySaved) colors.orange else colors.label,
-                                                fontSize = 12.sp,
-                                                fontWeight = FontWeight.Medium
-                                            )
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
                 if (aiNote.isNotBlank()) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedRectangle(16.dp))
+                            .clip(RoundedRectangle(14.dp))
                             .background(colors.aiTint)
-                            .padding(14.dp)
+                            .padding(12.dp)
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Image(
@@ -624,28 +664,104 @@ private fun AppleLookupPopupSheet(
                                 style = TextStyle(color = colors.indigo, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                             )
                         }
-                        Spacer(Modifier.height(5.dp))
+                        Spacer(Modifier.height(4.dp))
                         BasicText(
                             text = aiNote,
                             style = TextStyle(color = colors.label, fontSize = 13.5.sp, lineHeight = 20.sp)
                         )
                     }
                 }
+            }
 
-                // Optional diagnostic chip for troubleshooting X capture
-                if (app.prefs.debugCaptureBanner && request.captureSource.isNotBlank()) {
-                    BasicText(
-                        text = "抓取诊断：${request.captureSource}",
-                        style = TextStyle(color = colors.tertiaryLabel, fontSize = 11.sp),
+            // Zone 2: Pinned Tap-Any-Word Example Sentence Card (NEVER jumps when switching words!)
+            if (hasContext) {
+                Spacer(Modifier.height(10.dp))
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedRectangle(18.dp))
+                        .background(colors.contextTint)
+                        .padding(14.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        BasicText(
+                            text = "例句",
+                            style = TextStyle(color = colors.accent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        BasicText(
+                            text = "· 轻点句中任意词即查",
+                            style = TextStyle(color = colors.tertiaryLabel, fontSize = 11.sp),
+                            modifier = Modifier.weight(1f)
+                        )
+                        SentenceSpeakPill(
+                            text = request.context,
+                            idleLabel = "朗读例句",
+                            onClick = { onSpeak(request.context, true) }
+                        )
+                    }
+
+                    Spacer(Modifier.height(8.dp))
+
+                    var textLayoutResult by remember(request.context) { mutableStateOf<TextLayoutResult?>(null) }
+                    val annotatedSentence = remember(request.context, request.word, linkedSiblings, colors) {
+                        ComposeHighlightUtil.highlightPrimaryAndSiblings(
+                            sentence = request.context,
+                            primaryWord = request.word,
+                            siblingWords = linkedSiblings.map { it.word },
+                            primaryColor = colors.accent,
+                            primaryBg = colors.accent.copy(alpha = 0.16f),
+                            siblingColor = colors.orange,
+                            siblingBg = colors.orange.copy(alpha = 0.14f)
+                        )
+                    }
+
+                    Box(
                         modifier = Modifier
-                            .clip(RoundedRectangle(8.dp))
-                            .background(colors.secondaryFill)
-                            .padding(horizontal = 8.dp, vertical = 4.dp)
-                    )
+                            .fillMaxWidth()
+                            .heightIn(max = 185.dp)
+                            .verticalScroll(sentenceScrollState)
+                    ) {
+                        BasicText(
+                            text = annotatedSentence,
+                            style = TextStyle(color = colors.label, fontSize = 14.5.sp, lineHeight = 22.5.sp),
+                            onTextLayout = { textLayoutResult = it },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .pointerInput(request.context) {
+                                    detectTapGestures { tapOffset ->
+                                        val layout = textLayoutResult ?: return@detectTapGestures
+                                        val charIndex = layout.getOffsetForPosition(tapOffset)
+                                        val tappedWord = ComposeHighlightUtil.extractWordAtOffset(
+                                            request.context,
+                                            charIndex
+                                        )
+                                        if (tappedWord != null) {
+                                            onSwitchWordInSameContext(tappedWord)
+                                        }
+                                    }
+                                }
+                        )
+                    }
                 }
             }
 
-            Spacer(Modifier.height(16.dp))
+            if (app.prefs.debugCaptureBanner && request.captureSource.isNotBlank()) {
+                Spacer(Modifier.height(8.dp))
+                BasicText(
+                    text = "抓取诊断：${request.captureSource}",
+                    style = TextStyle(color = colors.tertiaryLabel, fontSize = 11.sp),
+                    modifier = Modifier
+                        .clip(RoundedRectangle(8.dp))
+                        .background(colors.secondaryFill)
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                )
+            }
+
+            Spacer(Modifier.height(14.dp))
 
             Row(
                 modifier = Modifier.fillMaxWidth(),

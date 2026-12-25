@@ -1,8 +1,18 @@
 package com.xword.app.ui.screens
 
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.widget.Toast
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -35,10 +45,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -48,12 +61,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.kyant.shapes.Capsule
 import com.kyant.shapes.RoundedRectangle
+import com.xword.app.BuildConfig
+import com.xword.app.R
 import com.xword.app.XWordApp
 import com.xword.app.data.AiProtocol
 import com.xword.app.data.OnlineDictService
 import com.xword.app.data.SentenceItem
 import com.xword.app.data.SrsScheduler
-import com.xword.app.data.TtsProtocol
+import com.xword.app.data.NeuralVoice
 import com.xword.app.data.TtsScope
 import com.xword.app.data.VocabEntry
 import com.xword.app.data.VocabStats
@@ -65,11 +80,14 @@ import com.xword.app.ui.apple.AppleSegmentedControl
 import com.xword.app.ui.apple.AppleSubPageScaffold
 import com.xword.app.ui.apple.AppleSwitch
 import com.xword.app.ui.apple.AppleTheme
+import com.xword.app.ui.apple.SentenceSpeakPill
+import com.xword.app.ui.apple.WordSpeakCircleButton
 import com.xword.app.util.AnkiDroidSync
+import com.xword.app.util.AppUpdateChecker
 import com.xword.app.util.ComposeHighlightUtil
 import com.xword.app.util.ExportFormat
-import com.xword.app.xposed.XWordHookStatus
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -220,21 +238,13 @@ fun PronunciationSubPage(
     val colors = AppleTheme.colors
     val prefs = XWordApp.instance.prefs
 
-    var accentIndex by remember { mutableIntStateOf(if (prefs.accentType == 1) 1 else 0) }
-    var aiTtsEnabled by remember { mutableStateOf(prefs.aiTtsEnabled) }
-    val protocols = TtsProtocol.entries
-    var protocolIndex by remember {
-        mutableIntStateOf(protocols.indexOfFirst { it.id == prefs.aiTtsProtocol }.coerceAtLeast(0))
-    }
-    var reuseCreds by remember { mutableStateOf(prefs.aiTtsReuseAiCredentials) }
-    var customBaseUrl by remember { mutableStateOf(prefs.aiTtsBaseUrl) }
-    var customApiKey by remember { mutableStateOf(prefs.aiTtsApiKey) }
-    var ttsModel by remember { mutableStateOf(prefs.aiTtsModel) }
-    var ttsVoice by remember { mutableStateOf(prefs.aiTtsVoice) }
+    var neuralEnabled by remember { mutableStateOf(prefs.neuralTtsEnabled) }
+    var selectedVoice by remember { mutableStateOf(NeuralVoice.fromShortName(prefs.neuralVoice)) }
     val scopes = TtsScope.entries
     var scopeIndex by remember {
-        mutableIntStateOf(scopes.indexOfFirst { it.id == prefs.aiTtsScope }.coerceAtLeast(0))
+        mutableIntStateOf(scopes.indexOfFirst { it.id == prefs.neuralTtsScope }.coerceAtLeast(0))
     }
+    var accentIndex by remember { mutableIntStateOf(if (prefs.accentType == 1) 1 else 0) }
 
     val cacheLimitOptions = listOf(30, 50, 100, 0)
     val cacheLimitLabels = listOf("30 MB", "50 MB", "100 MB", "不限")
@@ -243,150 +253,96 @@ fun PronunciationSubPage(
     }
     var cacheStats by remember { mutableStateOf(XWordApp.instance.audioPlayer.getCacheStats()) }
 
-    var testing by remember { mutableStateOf(false) }
-    var statusBanner by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
+    var loadingVoice by remember { mutableStateOf<NeuralVoice?>(null) }
+    var auditionJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    var errorBanner by remember { mutableStateOf<String?>(null) }
+    var lastError by remember { mutableStateOf("") }
 
-    val selectedProtocol = protocols[protocolIndex]
-    val urlHint = if (selectedProtocol == TtsProtocol.GEMINI) {
-        "如 https://generativelanguage.googleapis.com/v1beta"
-    } else {
-        "如 https://api.openai.com/v1"
-    }
-    val modelHint = if (selectedProtocol == TtsProtocol.GEMINI) {
-        "如 gemini-3.8-flash-tts"
-    } else {
-        "如 gpt-4o-mini-tts 或 tts-1"
-    }
-    val voiceHint = if (selectedProtocol == TtsProtocol.GEMINI) {
-        "如 Kore / Puck（留空默认）"
-    } else {
-        "如 nova / alloy（留空默认 alloy）"
+    fun auditionVoice(voice: NeuralVoice) {
+        auditionJob?.cancel()
+        loadingVoice = null
+        errorBanner = null
+        auditionJob = scope.launch {
+            val indicatorJob = launch {
+                kotlinx.coroutines.delay(150L)
+                loadingVoice = voice
+            }
+            try {
+                val res = XWordApp.instance.audioPlayer.previewNeuralVoice(
+                    sampleText = "You can't regulate intelligence.",
+                    voice = voice,
+                    cacheLimitMb = cacheLimitOptions[cacheLimitIndex]
+                )
+                indicatorJob.cancel()
+                loadingVoice = null
+                cacheStats = withContext(Dispatchers.IO) {
+                    XWordApp.instance.audioPlayer.getCacheStats()
+                }
+                res.onFailure { err ->
+                    val msg = err.message ?: "试听失败，请检查网络"
+                    lastError = msg
+                    errorBanner = msg
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                indicatorJob.cancel()
+                throw e
+            }
+        }
     }
 
     AppleSubPageScaffold(
         title = "朗读与发音",
         backLabel = "设置",
-        onBack = onBack,
-        trailing = {
-            BasicText(
-                text = "保存",
-                style = TextStyle(color = colors.accent, fontSize = 16.sp, fontWeight = FontWeight.SemiBold),
-                modifier = Modifier
-                    .clickable {
-                        prefs.accentType = if (accentIndex == 1) 1 else 2
-                        prefs.aiTtsEnabled = aiTtsEnabled
-                        prefs.aiTtsProtocol = selectedProtocol.id
-                        prefs.aiTtsReuseAiCredentials = reuseCreds
-                        prefs.aiTtsBaseUrl = customBaseUrl
-                        prefs.aiTtsApiKey = customApiKey
-                        prefs.aiTtsModel = ttsModel
-                        prefs.aiTtsVoice = ttsVoice
-                        prefs.aiTtsScope = scopes[scopeIndex].id
-                        val chosenLimit = cacheLimitOptions[cacheLimitIndex]
-                        prefs.audioCacheLimitMb = chosenLimit
-                        scope.launch(Dispatchers.IO) {
-                            XWordApp.instance.audioPlayer.enforceCacheLimit(chosenLimit)
-                        }
-                        onSaved()
-                        Toast.makeText(context, "发音设置已保存", Toast.LENGTH_SHORT).show()
-                        onBack()
-                    }
-                    .padding(horizontal = 6.dp, vertical = 6.dp)
-            )
-        }
+        onBack = onBack
     ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .verticalScroll(rememberScrollState())
                 .navigationBarsPadding()
-                .imePadding()
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(18.dp)
         ) {
-            // Section 1: Default Studio Pronunciation
+            // Section 1: Built-in Zero-Config Neural Voice Engine
             Column {
-                AppleSectionHeader(title = "默认发音")
-                AppleCard(modifier = Modifier.fillMaxWidth()) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        BasicText(
-                            text = "口音偏好",
-                            style = TextStyle(color = colors.label, fontSize = 15.5.sp),
-                            modifier = Modifier.weight(1f)
-                        )
-                        AppleSegmentedControl(
-                            items = listOf("美式 US", "英式 UK"),
-                            selectedIndex = accentIndex,
-                            onSelect = { idx ->
-                                accentIndex = idx
-                                prefs.accentType = if (idx == 1) 1 else 2
-                            },
-                            modifier = Modifier.width(164.dp)
-                        )
-                    }
-                    AppleHairlineDivider()
+                AppleSectionHeader(title = "语音引擎")
+                AppleCard(modifier = Modifier.fillMaxWidth().animateContentSize()) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clickable {
-                                prefs.accentType = if (accentIndex == 1) 1 else 2
-                                XWordApp.instance.speakWord("volume", isSentence = false)
+                                val next = !neuralEnabled
+                                neuralEnabled = next
+                                prefs.neuralTtsEnabled = next
+                                errorBanner = null
+                                onSaved()
                             }
-                            .padding(horizontal = 16.dp, vertical = 13.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        BasicText(
-                            text = "试听默认单词发音 (volume)",
-                            style = TextStyle(color = colors.accent, fontSize = 15.sp, fontWeight = FontWeight.Medium),
-                            modifier = Modifier.weight(1f)
-                        )
-                        Image(
-                            imageVector = AppleIcons.Speaker,
-                            contentDescription = null,
-                            colorFilter = ColorFilter.tint(colors.accent),
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-                }
-                Spacer(Modifier.height(6.dp))
-                BasicText(
-                    text = "单词默认播放有道/Google 词典真人发音；长例句若未开启 AI 语音朗读，则自动使用手机系统 TTS。",
-                    style = TextStyle(color = colors.secondaryLabel, fontSize = 12.sp, lineHeight = 17.sp),
-                    modifier = Modifier.padding(horizontal = 6.dp)
-                )
-            }
-
-            // Section 2: Optional AI TTS
-            Column {
-                AppleSectionHeader(title = "AI 语音朗读（可选）")
-                AppleCard(modifier = Modifier.fillMaxWidth()) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { aiTtsEnabled = !aiTtsEnabled }
                             .padding(horizontal = 16.dp, vertical = 12.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             BasicText(
-                                text = "启用 AI 朗读",
+                                text = "在线自然神经语音",
                                 style = TextStyle(color = colors.label, fontSize = 15.5.sp)
                             )
                             BasicText(
-                                text = "合成音频会自动缓存在本地，重复播放免消耗",
+                                text = "免费免配置（微软 Edge 神经语音），自动缓存本地",
                                 style = TextStyle(color = colors.secondaryLabel, fontSize = 12.sp)
                             )
                         }
                         Spacer(Modifier.width(10.dp))
-                        AppleSwitch(checked = aiTtsEnabled, onCheckedChange = { aiTtsEnabled = it })
+                        AppleSwitch(
+                            checked = neuralEnabled,
+                            onCheckedChange = { checked ->
+                                neuralEnabled = checked
+                                prefs.neuralTtsEnabled = checked
+                                errorBanner = null
+                                onSaved()
+                            }
+                        )
                     }
 
-                    if (aiTtsEnabled) {
+                    if (neuralEnabled) {
                         AppleHairlineDivider()
                         Column(
                             modifier = Modifier.padding(16.dp),
@@ -394,147 +350,184 @@ fun PronunciationSubPage(
                         ) {
                             Column {
                                 BasicText(
-                                    text = "TTS 接口协议",
-                                    style = TextStyle(color = colors.secondaryLabel, fontSize = 12.sp, fontWeight = FontWeight.Medium),
-                                    modifier = Modifier.padding(start = 4.dp, bottom = 5.dp)
-                                )
-                                AppleSegmentedControl(
-                                    items = protocols.map { it.label },
-                                    selectedIndex = protocolIndex,
-                                    onSelect = {
-                                        protocolIndex = it
-                                        statusBanner = null
-                                    },
-                                    modifier = Modifier.fillMaxWidth()
-                                )
-                            }
-
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedRectangle(12.dp))
-                                    .background(colors.secondaryFill)
-                                    .clickable { reuseCreds = !reuseCreds }
-                                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    BasicText(
-                                        text = "复用 AI 语境解析的接口与 Key",
-                                        style = TextStyle(color = colors.label, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                                    )
-                                    BasicText(
-                                        text = if (prefs.aiBaseUrl.isNotBlank()) prefs.aiBaseUrl else "尚未填写 AI 接口",
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        style = TextStyle(color = colors.secondaryLabel, fontSize = 11.5.sp)
-                                    )
-                                }
-                                Spacer(Modifier.width(8.dp))
-                                AppleSwitch(checked = reuseCreds, onCheckedChange = { reuseCreds = it })
-                            }
-
-                            if (!reuseCreds) {
-                                SubPageInputField(
-                                    label = "TTS Base URL",
-                                    value = customBaseUrl,
-                                    placeholder = urlHint,
-                                    onValueChange = { customBaseUrl = it }
-                                )
-                                SubPageInputField(
-                                    label = "TTS API Key",
-                                    value = customApiKey,
-                                    placeholder = "sk-... 或 AIza...",
-                                    isPassword = true,
-                                    onValueChange = { customApiKey = it }
-                                )
-                            }
-
-                            SubPageInputField(
-                                label = "TTS 模型名称",
-                                value = ttsModel,
-                                placeholder = modelHint,
-                                onValueChange = { ttsModel = it }
-                            )
-
-                            SubPageInputField(
-                                label = "音色 (Voice)",
-                                value = ttsVoice,
-                                placeholder = voiceHint,
-                                onValueChange = { ttsVoice = it }
-                            )
-
-                            Column {
-                                BasicText(
                                     text = "使用范围",
                                     style = TextStyle(color = colors.secondaryLabel, fontSize = 12.sp, fontWeight = FontWeight.Medium),
                                     modifier = Modifier.padding(start = 4.dp, bottom = 5.dp)
                                 )
                                 AppleSegmentedControl(
-                                    items = listOf("仅例句（推荐）", "单词与例句"),
+                                    items = listOf("单词与例句统一（推荐）", "仅例句"),
                                     selectedIndex = scopeIndex,
-                                    onSelect = { scopeIndex = it },
+                                    onSelect = { idx ->
+                                        scopeIndex = idx
+                                        prefs.neuralTtsScope = scopes[idx].id
+                                        onSaved()
+                                    },
                                     modifier = Modifier.fillMaxWidth()
                                 )
                             }
 
-                            statusBanner?.let { (ok, msg) ->
-                                val tint = if (ok) colors.green else colors.red
-                                BasicText(
-                                    text = msg,
-                                    style = TextStyle(color = tint, fontSize = 12.5.sp, lineHeight = 18.sp),
+                            Column {
+                                AnimatedVisibility(
+                                    visible = errorBanner != null,
+                                    enter = expandVertically() + fadeIn(),
+                                    exit = shrinkVertically() + fadeOut()
+                                ) {
+                                    BasicText(
+                                        text = errorBanner ?: lastError,
+                                        style = TextStyle(color = colors.red, fontSize = 12.5.sp, lineHeight = 18.sp),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(bottom = 12.dp)
+                                            .clip(RoundedRectangle(10.dp))
+                                            .background(colors.red.copy(alpha = 0.12f))
+                                            .padding(horizontal = 12.dp, vertical = 8.dp)
+                                    )
+                                }
+
+                                val isSynthesizing = loadingVoice != null
+                                Box(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .clip(RoundedRectangle(10.dp))
-                                        .background(tint.copy(alpha = 0.12f))
-                                        .padding(horizontal = 12.dp, vertical = 8.dp)
-                                )
+                                        .clip(Capsule())
+                                        .background(colors.accent.copy(alpha = 0.14f))
+                                        .clickable { auditionVoice(selectedVoice) }
+                                        .padding(vertical = 11.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    BasicText(
+                                        text = if (isSynthesizing) {
+                                            "正在合成试听（${loadingVoice?.shortBadge ?: selectedVoice.shortBadge}）..."
+                                        } else {
+                                            "试听例句朗读（${selectedVoice.shortBadge}）"
+                                        },
+                                        style = TextStyle(color = colors.accent, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold)
+                                    )
+                                }
                             }
+                        }
+                    } else {
+                        AppleHairlineDivider()
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            BasicText(
+                                text = "口音偏好",
+                                style = TextStyle(color = colors.label, fontSize = 15.5.sp),
+                                modifier = Modifier.weight(1f)
+                            )
+                            AppleSegmentedControl(
+                                items = listOf("美式 US", "英式 UK"),
+                                selectedIndex = accentIndex,
+                                onSelect = { idx ->
+                                    accentIndex = idx
+                                    prefs.accentType = if (idx == 1) 1 else 2
+                                    onSaved()
+                                },
+                                modifier = Modifier.width(164.dp)
+                            )
+                        }
+                        AppleHairlineDivider()
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    prefs.accentType = if (accentIndex == 1) 1 else 2
+                                    XWordApp.instance.speakWord("volume", isSentence = false)
+                                }
+                                .padding(horizontal = 16.dp, vertical = 13.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            BasicText(
+                                text = "试听词典发音 (volume)",
+                                style = TextStyle(color = colors.accent, fontSize = 15.sp, fontWeight = FontWeight.Medium),
+                                modifier = Modifier.weight(1f)
+                            )
+                            Image(
+                                imageVector = AppleIcons.Speaker,
+                                contentDescription = null,
+                                colorFilter = ColorFilter.tint(colors.accent),
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
+                BasicText(
+                    text = "免费直连微软 Edge 神经语音，单词与例句共享同一自然人声；断网或服务波动时自动回退词典与系统离线语音。",
+                    style = TextStyle(color = colors.secondaryLabel, fontSize = 12.sp, lineHeight = 17.sp),
+                    modifier = Modifier.padding(horizontal = 6.dp)
+                )
+            }
 
-                            Box(
+            // Section 2: Built-in Neural Voice Picker
+            if (neuralEnabled) {
+                Column {
+                    AppleSectionHeader(title = "发音音色（点选即可切换并试听）")
+                    AppleCard(modifier = Modifier.fillMaxWidth()) {
+                        val voices = NeuralVoice.entries
+                        voices.forEachIndexed { idx, voice ->
+                            val isSelected = voice == selectedVoice
+                            val isSynthesizingRow = loadingVoice == voice
+                            Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clip(Capsule())
-                                    .background(colors.accent.copy(alpha = 0.14f))
-                                    .clickable(enabled = !testing) {
-                                        testing = true
-                                        statusBanner = null
-                                        val effBase = if (reuseCreds) prefs.aiBaseUrl else customBaseUrl
-                                        val effKey = if (reuseCreds) prefs.aiApiKey else customApiKey
-                                        scope.launch {
-                                            val res = XWordApp.instance.audioPlayer.testAiTts(
-                                                sampleText = "Solar production could begin volume manufacturing soon.",
-                                                protocol = selectedProtocol,
-                                                baseUrl = effBase,
-                                                apiKey = effKey,
-                                                model = ttsModel,
-                                                voice = ttsVoice,
-                                                cacheLimitMb = cacheLimitOptions[cacheLimitIndex]
-                                            )
-                                            testing = false
-                                            cacheStats = withContext(Dispatchers.IO) {
-                                                XWordApp.instance.audioPlayer.getCacheStats()
-                                            }
-                                            res.onSuccess { msg -> statusBanner = true to msg }
-                                                .onFailure { err -> statusBanner = false to (err.message ?: "试听失败") }
-                                        }
+                                    .clickable {
+                                        selectedVoice = voice
+                                        accentIndex = if (voice.accentType == 1) 1 else 0
+                                        prefs.neuralVoice = voice.shortName
+                                        prefs.accentType = voice.accentType
+                                        onSaved()
+                                        auditionVoice(voice)
                                     }
-                                    .padding(vertical = 11.dp),
-                                contentAlignment = Alignment.Center
+                                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                BasicText(
-                                    text = if (testing) "正在合成试听..." else "试听 AI 例句朗读",
-                                    style = TextStyle(color = colors.accent, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold)
-                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    BasicText(
+                                        text = voice.displayName,
+                                        style = TextStyle(
+                                            color = if (isSelected) colors.accent else colors.label,
+                                            fontSize = 15.5.sp,
+                                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal
+                                        )
+                                    )
+                                    BasicText(
+                                        text = if (isSynthesizingRow) "正在合成..." else voice.subtitle,
+                                        style = TextStyle(
+                                            color = if (isSynthesizingRow) colors.accent else colors.secondaryLabel,
+                                            fontSize = 12.sp
+                                        )
+                                    )
+                                }
+                                Spacer(Modifier.width(10.dp))
+                                if (isSynthesizingRow) {
+                                    Image(
+                                        imageVector = AppleIcons.Speaker,
+                                        contentDescription = null,
+                                        colorFilter = ColorFilter.tint(colors.accent),
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                } else if (isSelected) {
+                                    Image(
+                                        imageVector = AppleIcons.Check,
+                                        contentDescription = null,
+                                        colorFilter = ColorFilter.tint(colors.accent),
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
                             }
+                            if (idx < voices.lastIndex) AppleHairlineDivider()
                         }
                     }
                 }
             }
 
-            // Section 3: Local Audio Cache Cap & Clear Button
+            // Section 3: Local Audio Cache Cap, Clear Button & System Offline TTS
             Column {
-                AppleSectionHeader(title = "缓存管理")
+                AppleSectionHeader(title = "缓存与离线兜底")
                 AppleCard(modifier = Modifier.fillMaxWidth()) {
                     Column(
                         modifier = Modifier
@@ -619,6 +612,40 @@ fun PronunciationSubPage(
                             )
                         }
                     }
+
+                    AppleHairlineDivider()
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                try {
+                                    context.startActivity(Intent("com.android.settings.TTS_SETTINGS"))
+                                } catch (_: Throwable) {
+                                    Toast.makeText(context, "无法打开系统语音设置", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                            .padding(horizontal = 16.dp, vertical = 13.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            BasicText(
+                                text = "系统离线语音设置",
+                                style = TextStyle(color = colors.label, fontSize = 15.5.sp)
+                            )
+                            BasicText(
+                                text = "无网络时自动回退至本机 TTS 引擎",
+                                style = TextStyle(color = colors.secondaryLabel, fontSize = 12.sp)
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Image(
+                            imageVector = AppleIcons.ChevronRight,
+                            contentDescription = null,
+                            colorFilter = ColorFilter.tint(colors.tertiaryLabel),
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
                 }
             }
         }
@@ -652,6 +679,7 @@ fun AiConfigSubPage(
     var fetchingModels by remember { mutableStateOf(false) }
     var testingConn by remember { mutableStateOf(false) }
     var statusBanner by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
+    var lastBanner by remember { mutableStateOf(true to "") }
 
     val selectedProtocol = protocols[protocolIndex]
     val urlPlaceholder = when (selectedProtocol) {
@@ -783,7 +811,6 @@ fun AiConfigSubPage(
                                     .background(colors.accent.copy(alpha = 0.14f))
                                     .clickable(enabled = !fetchingModels) {
                                         fetchingModels = true
-                                        statusBanner = null
                                         scope.launch {
                                             val res = OnlineDictService.fetchAvailableModels(
                                                 selectedProtocol, baseUrl, apiKey
@@ -791,9 +818,13 @@ fun AiConfigSubPage(
                                             fetchingModels = false
                                             res.onSuccess { list ->
                                                 fetchedModels = list
-                                                statusBanner = true to "已拉取 ${list.size} 个可用模型，轻点下方选用"
+                                                val next = true to "已拉取 ${list.size} 个可用模型，轻点下方选用"
+                                                lastBanner = next
+                                                statusBanner = next
                                             }.onFailure { err ->
-                                                statusBanner = false to (err.message ?: "拉取失败")
+                                                val next = false to (err.message ?: "拉取失败")
+                                                lastBanner = next
+                                                statusBanner = next
                                             }
                                         }
                                     }
@@ -807,7 +838,11 @@ fun AiConfigSubPage(
                         }
                     }
 
-                    if (fetchedModels.isNotEmpty()) {
+                    AnimatedVisibility(
+                        visible = fetchedModels.isNotEmpty(),
+                        enter = expandVertically() + fadeIn(),
+                        exit = shrinkVertically() + fadeOut()
+                    ) {
                         AppleCard(
                             modifier = Modifier.fillMaxWidth(),
                             cornerRadius = 14.dp,
@@ -859,7 +894,12 @@ fun AiConfigSubPage(
                         }
                     }
 
-                    statusBanner?.let { (ok, msg) ->
+                    AnimatedVisibility(
+                        visible = statusBanner != null,
+                        enter = expandVertically() + fadeIn(),
+                        exit = shrinkVertically() + fadeOut()
+                    ) {
+                        val (ok, msg) = statusBanner ?: lastBanner
                         val tint = if (ok) colors.green else colors.red
                         BasicText(
                             text = msg,
@@ -904,14 +944,20 @@ fun AiConfigSubPage(
                     .background(colors.secondaryFill)
                     .clickable(enabled = !testingConn) {
                         testingConn = true
-                        statusBanner = null
                         scope.launch {
                             val res = OnlineDictService.testConnection(
                                 selectedProtocol, baseUrl, apiKey, modelName
                             )
                             testingConn = false
-                            res.onSuccess { msg -> statusBanner = true to msg }
-                                .onFailure { err -> statusBanner = false to (err.message ?: "连接失败") }
+                            res.onSuccess { msg ->
+                                val next = true to msg
+                                lastBanner = next
+                                statusBanner = next
+                            }.onFailure { err ->
+                                val next = false to (err.message ?: "连接失败")
+                                lastBanner = next
+                                statusBanner = next
+                            }
                         }
                     }
                     .padding(vertical = 13.dp),
@@ -1083,14 +1129,13 @@ fun ExportSubPage(
 fun ModuleInfoSubPage(
     hookActive: Boolean,
     onTestPopup: () -> Unit,
-    onTestAudio: () -> Unit,
     onBack: () -> Unit
 ) {
     val colors = AppleTheme.colors
     val prefs = XWordApp.instance.prefs
     var debugBanner by remember { mutableStateOf(prefs.debugCaptureBanner) }
 
-    AppleSubPageScaffold(title = "Vector 模块", backLabel = "设置", onBack = onBack) {
+    AppleSubPageScaffold(title = "模块状态", backLabel = "设置", onBack = onBack) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -1110,93 +1155,422 @@ fun ModuleInfoSubPage(
                         )
                         Spacer(Modifier.width(8.dp))
                         BasicText(
-                            text = if (hookActive) "模块已激活 (Hook v${XWordHookStatus.hookVersion()})" else "模块尚未激活",
+                            text = if (hookActive) "模块已激活" else "模块尚未激活",
                             style = TextStyle(color = colors.label, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
                         )
                     }
                     Spacer(Modifier.height(10.dp))
                     BasicText(
-                        text = "底层监听 Android 系统 StaticLayout / BoringLayout 渲染缓冲，免疫 X 客户端混淆与 Compose 改版。\n\n" +
-                            "启用步骤：\n" +
-                            "1. 在 Vector (LSPosed) 启用「XWord」并勾选作用域 X (com.twitter.android)\n" +
-                            "2. 更新或重装 APK 后，强行停止并重新打开 X\n" +
-                            "3. 长按推文单词点菜单首位「查词」即可同步抓例句",
+                        text = "启用步骤：\n" +
+                            "1. 在 LSPosed / Vector 中启用「XWord」并勾选作用域 X (com.twitter.android)\n" +
+                            "2. 更新或重装后，强行停止并重新打开 X\n" +
+                            "3. 长按推文单词点「查词」即可同步抓原句",
                         style = TextStyle(color = colors.secondaryLabel, fontSize = 13.sp, lineHeight = 20.sp)
                     )
                 }
             }
 
-            AppleCard(modifier = Modifier.fillMaxWidth()) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable {
-                            debugBanner = !debugBanner
-                            prefs.debugCaptureBanner = debugBanner
+            Column {
+                AppleSectionHeader(title = "排查与体验")
+                AppleCard(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                debugBanner = !debugBanner
+                                prefs.debugCaptureBanner = debugBanner
+                            }
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            BasicText(
+                                text = "抓取诊断信息",
+                                style = TextStyle(color = colors.label, fontSize = 15.5.sp)
+                            )
+                            BasicText(
+                                text = "在查词弹窗底部显示例句命中来源（排查用）",
+                                style = TextStyle(color = colors.secondaryLabel, fontSize = 12.sp)
+                            )
                         }
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        BasicText(
-                            text = "抓取诊断信息",
-                            style = TextStyle(color = colors.label, fontSize = 15.5.sp)
-                        )
-                        BasicText(
-                            text = "在查词弹窗底部显示例句命中来源（排查用）",
-                            style = TextStyle(color = colors.secondaryLabel, fontSize = 12.sp)
+                        AppleSwitch(
+                            checked = debugBanner,
+                            onCheckedChange = {
+                                debugBanner = it
+                                prefs.debugCaptureBanner = it
+                            }
                         )
                     }
-                    AppleSwitch(
-                        checked = debugBanner,
-                        onCheckedChange = {
-                            debugBanner = it
-                            prefs.debugCaptureBanner = it
-                        }
-                    )
-                }
-                AppleHairlineDivider()
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable(onClick = onTestAudio)
-                        .padding(horizontal = 16.dp, vertical = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    BasicText(
-                        text = "测试发音引擎",
-                        style = TextStyle(color = colors.accent, fontSize = 15.5.sp, fontWeight = FontWeight.Medium),
-                        modifier = Modifier.weight(1f)
-                    )
-                    Image(
-                        imageVector = AppleIcons.ChevronRight,
-                        contentDescription = null,
-                        colorFilter = ColorFilter.tint(colors.tertiaryLabel),
-                        modifier = Modifier.size(16.dp)
-                    )
-                }
-                AppleHairlineDivider()
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable(onClick = onTestPopup)
-                        .padding(horizontal = 16.dp, vertical = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    BasicText(
-                        text = "预览推文查词弹窗",
-                        style = TextStyle(color = colors.accent, fontSize = 15.5.sp, fontWeight = FontWeight.Medium),
-                        modifier = Modifier.weight(1f)
-                    )
-                    Image(
-                        imageVector = AppleIcons.ChevronRight,
-                        contentDescription = null,
-                        colorFilter = ColorFilter.tint(colors.tertiaryLabel),
-                        modifier = Modifier.size(16.dp)
-                    )
+                    AppleHairlineDivider()
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(onClick = onTestPopup)
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        BasicText(
+                            text = "预览推文查词弹窗",
+                            style = TextStyle(color = colors.accent, fontSize = 15.5.sp, fontWeight = FontWeight.Medium),
+                            modifier = Modifier.weight(1f)
+                        )
+                        Image(
+                            imageVector = AppleIcons.ChevronRight,
+                            contentDescription = null,
+                            colorFilter = ColorFilter.tint(colors.tertiaryLabel),
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
                 }
             }
         }
+    }
+}
+
+private sealed interface UpdateCheckUiState {
+    data class Available(val info: AppUpdateChecker.ReleaseInfo) : UpdateCheckUiState
+    data object UpToDate : UpdateCheckUiState
+    data class Error(val message: String) : UpdateCheckUiState
+}
+
+@Composable
+fun AboutSubPage(
+    onBack: () -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val colors = AppleTheme.colors
+    val currentVersion = BuildConfig.VERSION_NAME
+
+    var checking by remember { mutableStateOf(false) }
+    var resultState by remember { mutableStateOf<UpdateCheckUiState?>(null) }
+    var lastResult by remember { mutableStateOf<UpdateCheckUiState>(UpdateCheckUiState.UpToDate) }
+
+    fun runUpdateCheck() {
+        if (checking) return
+        checking = true
+        scope.launch {
+            val res = AppUpdateChecker.checkLatestRelease(currentVersion)
+            checking = false
+            val next = res.fold(
+                onSuccess = { info ->
+                    if (info.hasUpdate) UpdateCheckUiState.Available(info)
+                    else UpdateCheckUiState.UpToDate
+                },
+                onFailure = { err ->
+                    UpdateCheckUiState.Error(err.message ?: "检查更新失败")
+                }
+            )
+            lastResult = next
+            resultState = next
+        }
+    }
+
+    AppleSubPageScaffold(title = "关于 XWord", backLabel = "设置", onBack = onBack) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .navigationBarsPadding()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(18.dp)
+        ) {
+            // Hero card
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 12.dp, bottom = 6.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                val iconShape = RoundedRectangle(18.dp)
+                Box(
+                    modifier = Modifier
+                        .size(72.dp)
+                        .shadow(
+                            elevation = if (colors.isDark) 4.dp else 14.dp,
+                            shape = iconShape,
+                            ambientColor = Color.Black.copy(alpha = 0.14f),
+                            spotColor = Color.Black.copy(alpha = 0.14f)
+                        )
+                        .clip(iconShape)
+                        .background(
+                            Brush.linearGradient(
+                                listOf(Color.White, Color(0xFFECEEF4))
+                            )
+                        )
+                        .border(0.6.dp, Color.Black.copy(alpha = 0.06f), iconShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Image(
+                        painter = painterResource(R.drawable.ic_launcher_fg),
+                        contentDescription = "XWord 图标",
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+
+                Spacer(Modifier.height(14.dp))
+
+                BasicText(
+                    text = "XWord",
+                    style = TextStyle(
+                        color = colors.label,
+                        fontSize = 22.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = (-0.4).sp
+                    )
+                )
+                Spacer(Modifier.height(4.dp))
+                BasicText(
+                    text = "版本 v$currentVersion",
+                    style = TextStyle(color = colors.secondaryLabel, fontSize = 13.5.sp)
+                )
+                Spacer(Modifier.height(4.dp))
+                BasicText(
+                    text = "刷 X 划词查词、原句收藏与艾宾浩斯复习",
+                    style = TextStyle(color = colors.tertiaryLabel, fontSize = 12.5.sp)
+                )
+            }
+
+            // Version update card
+            Column {
+                AppleSectionHeader(title = "版本更新")
+                AppleCard(modifier = Modifier.fillMaxWidth().animateContentSize()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(enabled = !checking) { runUpdateCheck() }
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        BasicText(
+                            text = "检查更新",
+                            style = TextStyle(
+                                color = if (checking) colors.secondaryLabel else colors.label,
+                                fontSize = 15.5.sp
+                            ),
+                            modifier = Modifier.weight(1f)
+                        )
+                        BasicText(
+                            text = if (checking) "检查中…" else "v$currentVersion",
+                            style = TextStyle(color = colors.secondaryLabel, fontSize = 14.sp),
+                            modifier = Modifier.padding(end = 6.dp)
+                        )
+                        Image(
+                            imageVector = AppleIcons.ChevronRight,
+                            contentDescription = null,
+                            colorFilter = ColorFilter.tint(colors.tertiaryLabel),
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+
+                    AnimatedVisibility(
+                        visible = resultState != null,
+                        enter = expandVertically() + fadeIn(),
+                        exit = shrinkVertically() + fadeOut()
+                    ) {
+                        val state = resultState ?: lastResult
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            AppleHairlineDivider()
+                            when (state) {
+                                is UpdateCheckUiState.Available -> {
+                                    val info = state.info
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(16.dp),
+                                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(8.dp)
+                                                    .clip(CircleShape)
+                                                    .background(colors.green)
+                                            )
+                                            Spacer(Modifier.width(7.dp))
+                                            BasicText(
+                                                text = "发现新版本 ${info.tagName}",
+                                                style = TextStyle(
+                                                    color = colors.green,
+                                                    fontSize = 14.5.sp,
+                                                    fontWeight = FontWeight.SemiBold
+                                                )
+                                            )
+                                        }
+                                        val notes = info.body.trim().take(360)
+                                        if (notes.isNotEmpty()) {
+                                            BasicText(
+                                                text = notes,
+                                                style = TextStyle(
+                                                    color = colors.secondaryLabel,
+                                                    fontSize = 12.5.sp,
+                                                    lineHeight = 18.sp
+                                                )
+                                            )
+                                        }
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .clip(Capsule())
+                                                    .background(colors.accent)
+                                                    .clickable {
+                                                        openExternalUrl(context, info.apkDownloadUrl ?: info.htmlUrl)
+                                                    }
+                                                    .padding(vertical = 10.dp),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                BasicText(
+                                                    text = "直接下载 APK",
+                                                    style = TextStyle(
+                                                        color = Color.White,
+                                                        fontSize = 13.5.sp,
+                                                        fontWeight = FontWeight.SemiBold
+                                                    )
+                                                )
+                                            }
+                                            Box(
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .clip(Capsule())
+                                                    .background(colors.secondaryFill)
+                                                    .clickable { openExternalUrl(context, info.htmlUrl) }
+                                                    .padding(vertical = 10.dp),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                BasicText(
+                                                    text = "前往发布页",
+                                                    style = TextStyle(
+                                                        color = colors.label,
+                                                        fontSize = 13.5.sp,
+                                                        fontWeight = FontWeight.Medium
+                                                    )
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+
+                                UpdateCheckUiState.UpToDate -> {
+                                    BasicText(
+                                        text = "当前已是最新版本（v$currentVersion）",
+                                        style = TextStyle(
+                                            color = colors.green,
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.Medium
+                                        ),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 16.dp, vertical = 12.dp)
+                                    )
+                                }
+
+                                is UpdateCheckUiState.Error -> {
+                                    BasicText(
+                                        text = state.message,
+                                        style = TextStyle(
+                                            color = colors.red,
+                                            fontSize = 13.sp,
+                                            lineHeight = 18.sp
+                                        ),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 16.dp, vertical = 12.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Open source & project links
+            Column {
+                AppleSectionHeader(title = "开源与项目")
+                AppleCard(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { openExternalUrl(context, AppUpdateChecker.REPO_URL) }
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        BasicText(
+                            text = "GitHub 主页",
+                            style = TextStyle(color = colors.label, fontSize = 15.5.sp),
+                            modifier = Modifier.weight(1f)
+                        )
+                        BasicText(
+                            text = "${AppUpdateChecker.REPO_OWNER}/${AppUpdateChecker.REPO_NAME}",
+                            style = TextStyle(color = colors.secondaryLabel, fontSize = 14.sp),
+                            modifier = Modifier.padding(end = 6.dp)
+                        )
+                        Image(
+                            imageVector = AppleIcons.ChevronRight,
+                            contentDescription = null,
+                            colorFilter = ColorFilter.tint(colors.tertiaryLabel),
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                    AppleHairlineDivider()
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { openExternalUrl(context, AppUpdateChecker.RELEASES_URL) }
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        BasicText(
+                            text = "版本发布记录",
+                            style = TextStyle(color = colors.label, fontSize = 15.5.sp),
+                            modifier = Modifier.weight(1f)
+                        )
+                        BasicText(
+                            text = "Releases",
+                            style = TextStyle(color = colors.secondaryLabel, fontSize = 14.sp),
+                            modifier = Modifier.padding(end = 6.dp)
+                        )
+                        Image(
+                            imageVector = AppleIcons.ChevronRight,
+                            contentDescription = null,
+                            colorFilter = ColorFilter.tint(colors.tertiaryLabel),
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                    AppleHairlineDivider()
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        BasicText(
+                            text = "开源协议",
+                            style = TextStyle(color = colors.label, fontSize = 15.5.sp),
+                            modifier = Modifier.weight(1f)
+                        )
+                        BasicText(
+                            text = "MIT License",
+                            style = TextStyle(color = colors.secondaryLabel, fontSize = 14.sp)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun openExternalUrl(context: Context, url: String) {
+    try {
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(intent)
+    } catch (_: Throwable) {
+        Toast.makeText(context, "未找到可用浏览器打开链接", Toast.LENGTH_SHORT).show()
     }
 }
 
@@ -1222,27 +1596,34 @@ fun WordDetailSubPage(
     var noteDraft by remember(entry.id) { mutableStateOf(entry.userNote) }
     var aiLoading by remember(entry.id) { mutableStateOf(false) }
     var localAiNote by remember(entry.id, entry.aiNote) { mutableStateOf(entry.aiNote) }
+    var deleting by remember(entry.id) { mutableStateOf(false) }
+
+    val sentences = entry.sentences.ifEmpty {
+        if (entry.contextSentence.isNotBlank()) {
+            listOf(SentenceItem(0L, entry.contextSentence, "", entry.updatedAt))
+        } else emptyList()
+    }
+
+    // Silently prefetch primary sentence audio when opening word detail so tapping "朗读" is instant
+    androidx.compose.runtime.LaunchedEffect(entry.id) {
+        val primaryText = sentences.firstOrNull()?.text.orEmpty()
+        if (primaryText.isNotBlank()) {
+            delay(200L)
+            app.prefetchAudio(primaryText, isSentence = true)
+        }
+    }
 
     AppleSubPageScaffold(
         title = entry.word,
         backLabel = backLabel,
         onBack = onBack,
         trailing = {
-            Box(
-                modifier = Modifier
-                    .size(34.dp)
-                    .clip(CircleShape)
-                    .background(colors.accent.copy(alpha = 0.12f))
-                    .clickable { onSpeakWord(entry.word) },
-                contentAlignment = Alignment.Center
-            ) {
-                Image(
-                    imageVector = AppleIcons.Speaker,
-                    contentDescription = "发音",
-                    colorFilter = ColorFilter.tint(colors.accent),
-                    modifier = Modifier.size(17.dp)
-                )
-            }
+            WordSpeakCircleButton(
+                word = entry.word,
+                size = 34.dp,
+                iconSize = 17.dp,
+                onClick = { onSpeakWord(entry.word) }
+            )
         }
     ) {
         Column(
@@ -1279,11 +1660,6 @@ fun WordDetailSubPage(
             }
 
             // Linked Sentences (clean, NO @author!)
-            val sentences = entry.sentences.ifEmpty {
-                if (entry.contextSentence.isNotBlank()) {
-                    listOf(SentenceItem(0L, entry.contextSentence, "", entry.updatedAt))
-                } else emptyList()
-            }
             if (sentences.isNotEmpty()) {
                 Column {
                     AppleSectionHeader(title = "例句 (${sentences.size})")
@@ -1301,18 +1677,11 @@ fun WordDetailSubPage(
                                             style = TextStyle(color = colors.accent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold),
                                             modifier = Modifier.weight(1f)
                                         )
-                                        Box(
-                                            modifier = Modifier
-                                                .clip(Capsule())
-                                                .background(colors.accent.copy(alpha = 0.12f))
-                                                .clickable { onSpeakSentence(s.text) }
-                                                .padding(horizontal = 9.dp, vertical = 3.5.dp)
-                                        ) {
-                                            BasicText(
-                                                text = "朗读",
-                                                style = TextStyle(color = colors.accent, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
-                                            )
-                                        }
+                                        SentenceSpeakPill(
+                                            text = s.text,
+                                            idleLabel = "朗读",
+                                            onClick = { onSpeakSentence(s.text) }
+                                        )
                                     }
                                     Spacer(Modifier.height(7.dp))
                                     BasicText(
@@ -1501,7 +1870,10 @@ fun WordDetailSubPage(
                     modifier = Modifier
                         .clip(Capsule())
                         .background(colors.red.copy(alpha = 0.13f))
-                        .clickable(onClick = onDelete)
+                        .clickable(enabled = !deleting) {
+                            deleting = true
+                            onDelete()
+                        }
                         .padding(horizontal = 20.dp, vertical = 12.dp),
                     contentAlignment = Alignment.Center
                 ) {

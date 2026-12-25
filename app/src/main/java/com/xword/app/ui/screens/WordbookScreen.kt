@@ -55,6 +55,7 @@ import com.xword.app.ui.apple.AppleHairlineDivider
 import com.xword.app.ui.apple.AppleIcons
 import com.xword.app.ui.apple.AppleSectionHeader
 import com.xword.app.ui.apple.AppleTheme
+import com.xword.app.ui.apple.WordSpeakCircleButton
 import java.util.Calendar
 
 /**
@@ -434,21 +435,12 @@ private fun CompactWordRow(
 
         Spacer(Modifier.width(10.dp))
 
-        Box(
-            modifier = Modifier
-                .size(36.dp)
-                .clip(CircleShape)
-                .background(colors.accent.copy(alpha = 0.10f))
-                .clickable(onClick = onSpeak),
-            contentAlignment = Alignment.Center
-        ) {
-            Image(
-                imageVector = AppleIcons.Speaker,
-                contentDescription = "播放发音",
-                colorFilter = ColorFilter.tint(colors.accent),
-                modifier = Modifier.size(18.dp)
-            )
-        }
+        WordSpeakCircleButton(
+            word = entry.word,
+            size = 36.dp,
+            iconSize = 18.dp,
+            onClick = onSpeak
+        )
     }
 }
 

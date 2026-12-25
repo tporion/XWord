@@ -46,7 +46,7 @@ import androidx.core.content.ContextCompat
 import com.kyant.backdrop.backdrops.layerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import com.xword.app.XWordApp
-import com.xword.app.data.AiProtocol
+import com.xword.app.data.NeuralVoice
 import com.xword.app.data.Prefs
 import com.xword.app.data.ReviewRating
 import com.xword.app.data.ReviewUndoSnapshot
@@ -62,6 +62,7 @@ import com.xword.app.ui.apple.AppleThemeRoot
 import com.xword.app.ui.apple.LiquidGlassCircleButton
 import com.xword.app.ui.apple.LiquidGlassTab
 import com.xword.app.ui.apple.LiquidGlassTabBar
+import com.xword.app.ui.screens.AboutSubPage
 import com.xword.app.ui.screens.AiConfigSubPage
 import com.xword.app.ui.screens.CardEnterMode
 import com.xword.app.ui.screens.DailyLimitSubPage
@@ -108,6 +109,11 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         resumeTick.intValue++
+    }
+
+    override fun onStop() {
+        super.onStop()
+        XWordApp.instance.stopAudio()
     }
 
     private fun launchPopup(word: String, context: String, author: String) {
@@ -163,19 +169,18 @@ private fun XWordAppleRoot(
     var localRefresh by remember { mutableIntStateOf(0) }
     var queueReloadTick by remember { mutableIntStateOf(0) }
 
-    // Full-screen horizontal push navigation stack
-    var activeSubPage by remember { mutableStateOf<AppSubPage?>(null) }
-    var returnSubPage by remember { mutableStateOf<AppSubPage?>(null) }
+    // Multi-level full-screen horizontal push & predictive-back stack
+    var subPageStack by remember { mutableStateOf<List<AppSubPage>>(emptyList()) }
 
-    fun pushSubPage(page: AppSubPage, returnTo: AppSubPage? = null) {
-        returnSubPage = returnTo
-        activeSubPage = page
+    fun pushSubPage(page: AppSubPage) {
+        if (subPageStack.lastOrNull() == page) return
+        subPageStack = subPageStack + page
     }
 
-    fun popSubPage() {
-        val prev = returnSubPage
-        returnSubPage = null
-        activeSubPage = prev
+    fun popSubPage(expected: AppSubPage? = null) {
+        if (subPageStack.isEmpty()) return
+        if (expected != null && subPageStack.lastOrNull() != expected) return
+        subPageStack = subPageStack.dropLast(1)
     }
 
     // Notification runtime permission launcher (Android 13+)
@@ -194,23 +199,30 @@ private fun XWordAppleRoot(
         }
     }
 
-    // AnkiDroid API permission launcher & sync helper
+    // AnkiDroid API permission launcher & sync helper (guarded against duplicate concurrent syncs)
     var pendingAnkiEntries by remember { mutableStateOf<List<VocabEntry>?>(null) }
+    var ankiSyncing by remember { mutableStateOf(false) }
 
     fun executeAnkiSync(entries: List<VocabEntry>) {
+        if (ankiSyncing) return
+        ankiSyncing = true
         scope.launch {
-            val res = withContext(Dispatchers.IO) {
-                AnkiDroidSync.syncEntries(context, entries)
-            }
-            res.onSuccess { sr ->
-                val msg = if (sr.skipped > 0) {
-                    "已同步 ${sr.added} 词至 AnkiDroid「${sr.deckName}」（跳过 ${sr.skipped} 个重复词）"
-                } else {
-                    "已同步 ${sr.added} 词至 AnkiDroid「${sr.deckName}」"
+            try {
+                val res = withContext(Dispatchers.IO) {
+                    AnkiDroidSync.syncEntries(context, entries)
                 }
-                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
-            }.onFailure { err ->
-                Toast.makeText(context, err.message ?: "同步到 AnkiDroid 失败", Toast.LENGTH_LONG).show()
+                res.onSuccess { sr ->
+                    val msg = if (sr.skipped > 0) {
+                        "已同步 ${sr.added} 词至 AnkiDroid「${sr.deckName}」（跳过 ${sr.skipped} 个重复词）"
+                    } else {
+                        "已同步 ${sr.added} 词至 AnkiDroid「${sr.deckName}」"
+                    }
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                }.onFailure { err ->
+                    Toast.makeText(context, err.message ?: "同步到 AnkiDroid 失败", Toast.LENGTH_LONG).show()
+                }
+            } finally {
+                ankiSyncing = false
             }
         }
     }
@@ -228,6 +240,10 @@ private fun XWordAppleRoot(
     }
 
     fun triggerAnkiSync(entries: List<VocabEntry>) {
+        if (ankiSyncing) {
+            Toast.makeText(context, "正在同步到 AnkiDroid，请稍候…", Toast.LENGTH_SHORT).show()
+            return
+        }
         if (entries.isEmpty()) {
             Toast.makeText(context, "当前没有可同步的生词", Toast.LENGTH_SHORT).show()
             return
@@ -288,17 +304,12 @@ private fun XWordAppleRoot(
         drawContent()
     }
 
-    val dockHideProgress by animateFloatAsState(
-        targetValue = if (activeSubPage == null) 0f else 1f,
-        animationSpec = spring(dampingRatio = 0.88f, stiffness = 380f),
-        label = "dockHide"
-    )
     val dockOffsetPx = with(density) { 120.dp.toPx() }
 
     ApplePushNavigator(
-        subPage = activeSubPage,
-        onBack = { popSubPage() },
-        baseContent = {
+        backStack = subPageStack,
+        onPop = { popSubPage() },
+        baseContent = { coverProgress ->
             Box(modifier = Modifier.fillMaxSize()) {
                 // Recorded GPU backdrop layer for floating Liquid Glass dock
                 Box(
@@ -441,20 +452,21 @@ private fun XWordAppleRoot(
                             onOpenPronunciation = { pushSubPage(AppSubPage.Pronunciation) },
                             onOpenModuleInfo = { pushSubPage(AppSubPage.ModuleInfo) },
                             onOpenAiConfig = { pushSubPage(AppSubPage.AiConfig) },
-                            onOpenExport = { pushSubPage(AppSubPage.Export) }
+                            onOpenExport = { pushSubPage(AppSubPage.Export) },
+                            onOpenAbout = { pushSubPage(AppSubPage.About) }
                         )
                     }
                 }
 
                 // ==================== FLOATING iOS 26 LIQUID GLASS DOCK ====================
-                if (dockHideProgress < 0.99f) {
+                if (coverProgress < 0.99f) {
                     Row(
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
                             .fillMaxWidth()
                             .graphicsLayer {
-                                translationY = dockOffsetPx * dockHideProgress
-                                alpha = 1f - dockHideProgress
+                                translationY = dockOffsetPx * coverProgress
+                                alpha = (1f - coverProgress).coerceIn(0f, 1f)
                             }
                             .navigationBarsPadding()
                             .padding(horizontal = 20.dp, vertical = 14.dp),
@@ -549,7 +561,7 @@ private fun XWordAppleRoot(
                         extraBatchBonus = 0
                         reloadAll(alsoRebuildQueue = true)
                     },
-                    onBack = { popSubPage() }
+                    onBack = { popSubPage(page) }
                 )
 
                 AppSubPage.ReminderTime -> ReminderTimeSubPage(
@@ -563,14 +575,14 @@ private fun XWordAppleRoot(
                         ReviewReminderManager.syncSchedule(context)
                         Toast.makeText(context, "提醒时间已更新为 %02d:%02d".format(h, m), Toast.LENGTH_SHORT).show()
                     },
-                    onBack = { popSubPage() }
+                    onBack = { popSubPage(page) }
                 )
 
                 AppSubPage.Pronunciation -> PronunciationSubPage(
                     onSaved = {
                         pronunciationLabel = buildPronunciationLabel(prefs)
                     },
-                    onBack = { popSubPage() }
+                    onBack = { popSubPage(page) }
                 )
 
                 AppSubPage.AiConfig -> AiConfigSubPage(
@@ -578,7 +590,7 @@ private fun XWordAppleRoot(
                         aiStatusLabel = buildAiStatusLabel(prefs)
                         pronunciationLabel = buildPronunciationLabel(prefs)
                     },
-                    onBack = { popSubPage() }
+                    onBack = { popSubPage(page) }
                 )
 
                 AppSubPage.Export -> ExportSubPage(
@@ -601,15 +613,20 @@ private fun XWordAppleRoot(
                             if (entries.isEmpty()) {
                                 Toast.makeText(context, "当前没有可导出的生词", Toast.LENGTH_SHORT).show()
                             } else if (asFile) {
-                                VocabExporter.shareAsFile(context, entries, fmt)
+                                val file = withContext(Dispatchers.IO) {
+                                    VocabExporter.prepareExportFile(context, entries, fmt)
+                                }
+                                VocabExporter.launchShareIntent(context, file, fmt)
                             } else {
-                                val rendered = VocabExporter.render(entries, fmt)
+                                val rendered = withContext(Dispatchers.IO) {
+                                    VocabExporter.render(entries, fmt)
+                                }
                                 VocabExporter.copyToClipboard(context, rendered, fmt.label)
                                 Toast.makeText(context, "已复制 ${entries.size} 个单词", Toast.LENGTH_SHORT).show()
                             }
                         }
                     },
-                    onBack = { popSubPage() }
+                    onBack = { popSubPage(page) }
                 )
 
                 AppSubPage.ModuleInfo -> ModuleInfoSubPage(
@@ -621,22 +638,22 @@ private fun XWordAppleRoot(
                             ""
                         )
                     },
-                    onTestAudio = { onSpeak("volume", false) },
-                    onBack = { popSubPage() }
+                    onBack = { popSubPage(page) }
+                )
+
+                AppSubPage.About -> AboutSubPage(
+                    onBack = { popSubPage(page) }
                 )
 
                 AppSubPage.Search -> UnifiedSearchSubPage(
                     allWords = allVocabList,
-                    onBack = { popSubPage() },
+                    onBack = { popSubPage(page) },
                     onLookupDictionary = { word ->
-                        popSubPage()
+                        popSubPage(AppSubPage.Search)
                         onOpenPopup(word, "", "")
                     },
                     onSelectSavedWord = { entry ->
-                        pushSubPage(
-                            page = AppSubPage.WordDetail(entry.id, backLabel = "搜词"),
-                            returnTo = AppSubPage.Search
-                        )
+                        pushSubPage(AppSubPage.WordDetail(entry.id, backLabel = "搜词"))
                     }
                 )
 
@@ -646,7 +663,7 @@ private fun XWordAppleRoot(
                         WordDetailSubPage(
                             entry = entry,
                             backLabel = page.backLabel,
-                            onBack = { popSubPage() },
+                            onBack = { popSubPage(page) },
                             onSpeakWord = { onSpeak(it, false) },
                             onSpeakSentence = { onSpeak(it, true) },
                             onLookupSibling = { word, sentence ->
@@ -686,7 +703,7 @@ private fun XWordAppleRoot(
                                             app.vocabRepo.deleteById(entry.id)
                                         }
                                     }
-                                    popSubPage()
+                                    popSubPage(page)
                                     reloadAll(alsoRebuildQueue = true)
                                     Toast.makeText(context, "已删除 ${entry.word}", Toast.LENGTH_SHORT).show()
                                 }
@@ -707,12 +724,13 @@ private fun XWordAppleRoot(
 
 private fun buildAiStatusLabel(prefs: Prefs): String {
     if (!prefs.isAiConfigured()) return "未配置"
-    val protocol = AiProtocol.fromId(prefs.aiProtocol).label
-    return "$protocol · ${prefs.aiModel}"
+    return prefs.aiModel
 }
 
 private fun buildPronunciationLabel(prefs: Prefs): String {
-    if (prefs.isAiTtsConfigured()) return "AI 朗读"
+    if (prefs.neuralTtsEnabled) {
+        return NeuralVoice.fromShortName(prefs.neuralVoice).shortBadge
+    }
     val accent = if (prefs.accentType == 1) "英音" else "美音"
-    return "默认 · $accent"
+    return "词典与系统 · $accent"
 }

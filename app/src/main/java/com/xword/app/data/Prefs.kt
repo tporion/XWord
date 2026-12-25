@@ -62,53 +62,29 @@ class Prefs(context: Context) {
 
     fun isAiConfigured(): Boolean = aiBaseUrl.isNotBlank() && aiApiKey.isNotBlank() && aiModel.isNotBlank()
 
-    // ==================== AI TTS Preferences ====================
+    // ==================== Built-in Neural TTS Preferences (Zero-Config) ====================
 
-    var aiTtsEnabled: Boolean
-        get() = sp.getBoolean("ai_tts_enabled", false)
-        set(value) = sp.edit().putBoolean("ai_tts_enabled", value).apply()
+    /** Free built-in Microsoft Edge Neural TTS (enabled by default for natural unified voice) */
+    var neuralTtsEnabled: Boolean
+        get() = sp.getBoolean("neural_tts_enabled", true)
+        set(value) = sp.edit().putBoolean("neural_tts_enabled", value).apply()
 
-    /** Protocol tag: "openai" | "gemini" */
-    var aiTtsProtocol: String
-        get() = sp.getString("ai_tts_protocol", TtsProtocol.OPENAI.id).orEmpty().ifBlank { TtsProtocol.OPENAI.id }
-        set(value) = sp.edit().putString("ai_tts_protocol", value).apply()
+    /** Neural voice ShortName (e.g. "en-US-EmmaMultilingualNeural") */
+    var neuralVoice: String
+        get() = sp.getString("neural_voice", NeuralVoice.US_EMMA.shortName)
+            .orEmpty()
+            .ifBlank { NeuralVoice.US_EMMA.shortName }
+        set(value) = sp.edit().putString("neural_voice", value.trim()).apply()
 
-    var aiTtsReuseAiCredentials: Boolean
-        get() = sp.getBoolean("ai_tts_reuse_ai_creds", true)
-        set(value) = sp.edit().putBoolean("ai_tts_reuse_ai_creds", value).apply()
-
-    var aiTtsBaseUrl: String
-        get() = sp.getString("ai_tts_base_url", "").orEmpty()
-        set(value) = sp.edit().putString("ai_tts_base_url", value.trim()).apply()
-
-    var aiTtsApiKey: String
-        get() = sp.getString("ai_tts_api_key", "").orEmpty()
-        set(value) = sp.edit().putString("ai_tts_api_key", value.trim()).apply()
-
-    var aiTtsModel: String
-        get() = sp.getString("ai_tts_model", "").orEmpty()
-        set(value) = sp.edit().putString("ai_tts_model", value.trim()).apply()
-
-    var aiTtsVoice: String
-        get() = sp.getString("ai_tts_voice", "").orEmpty()
-        set(value) = sp.edit().putString("ai_tts_voice", value.trim()).apply()
-
-    /** Scope tag: "sentence_only" | "all" */
-    var aiTtsScope: String
-        get() = sp.getString("ai_tts_scope", TtsScope.SENTENCE_ONLY.id).orEmpty().ifBlank { TtsScope.SENTENCE_ONLY.id }
-        set(value) = sp.edit().putString("ai_tts_scope", value).apply()
+    /** Scope tag: "all" (unified word + sentence) | "sentence_only" */
+    var neuralTtsScope: String
+        get() = sp.getString("neural_tts_scope", TtsScope.ALL.id).orEmpty().ifBlank { TtsScope.ALL.id }
+        set(value) = sp.edit().putString("neural_tts_scope", value).apply()
 
     /** Audio cache cap in MB: 30 / 50 (default) / 100 / 0 (unlimited) */
     var audioCacheLimitMb: Int
         get() = sp.getInt("audio_cache_limit_mb", 50)
         set(value) = sp.edit().putInt("audio_cache_limit_mb", value.coerceAtLeast(0)).apply()
-
-    fun effectiveTtsBaseUrl(): String = if (aiTtsReuseAiCredentials) aiBaseUrl else aiTtsBaseUrl
-
-    fun effectiveTtsApiKey(): String = if (aiTtsReuseAiCredentials) aiApiKey else aiTtsApiKey
-
-    fun isAiTtsConfigured(): Boolean =
-        aiTtsEnabled && effectiveTtsBaseUrl().isNotBlank() && effectiveTtsApiKey().isNotBlank() && aiTtsModel.isNotBlank()
 
     fun formattedReminderTime(): String = "%02d:%02d".format(reminderHour, reminderMinute)
 }

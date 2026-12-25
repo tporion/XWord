@@ -179,4 +179,36 @@ object ComposeHighlightUtil {
         }
         return seen.toList()
     }
+
+    /**
+     * Extracts the English word/hyphenated compound at [charOffset] inside [sentence]
+     * when the user taps directly on a word inside an example sentence.
+     */
+    fun extractWordAtOffset(sentence: String, charOffset: Int): String? {
+        if (sentence.isEmpty() || charOffset < 0 || charOffset >= sentence.length) return null
+
+        fun isWordChar(c: Char): Boolean = c in 'a'..'z' || c in 'A'..'Z' || c == '\'' || c == '’' || c == '-'
+
+        var idx = charOffset
+        if (!isWordChar(sentence[idx])) {
+            // Allow 1-char tap tolerance to the left or right (e.g. tapping right on a trailing comma/space)
+            idx = when {
+                idx > 0 && isWordChar(sentence[idx - 1]) -> idx - 1
+                idx + 1 < sentence.length && isWordChar(sentence[idx + 1]) -> idx + 1
+                else -> return null
+            }
+        }
+
+        var start = idx
+        while (start > 0 && isWordChar(sentence[start - 1])) start--
+        var end = idx + 1
+        while (end < sentence.length && isWordChar(sentence[end])) end++
+
+        val token = sentence.substring(start, end)
+            .replace('’', '\'')
+            .trim('\'', '-')
+        if (token.length < 2) return null
+        if (!token.any { it in 'a'..'z' || it in 'A'..'Z' }) return null
+        return token
+    }
 }

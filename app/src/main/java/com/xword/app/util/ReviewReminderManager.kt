@@ -16,6 +16,7 @@ import com.xword.app.data.Prefs
 import com.xword.app.data.VocabRepository
 import com.xword.app.ui.MainActivity
 import java.util.Calendar
+import java.util.concurrent.Executors
 
 object ReviewReminderManager {
 
@@ -24,9 +25,11 @@ object ReviewReminderManager {
     private const val NOTIFICATION_ID = 202612
     private const val REQUEST_CODE = 9001
 
+    private val bgExecutor = Executors.newSingleThreadExecutor()
+
     fun ensureChannel(context: Context) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
             val existing = nm.getNotificationChannel(CHANNEL_ID)
             if (existing == null) {
                 val channel = NotificationChannel(
@@ -65,7 +68,10 @@ object ReviewReminderManager {
         try {
             am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, cal.timeInMillis, pending)
         } catch (_: Throwable) {
-            am.set(AlarmManager.RTC_WAKEUP, cal.timeInMillis, pending)
+            try {
+                am.set(AlarmManager.RTC_WAKEUP, cal.timeInMillis, pending)
+            } catch (_: Throwable) {
+            }
         }
     }
 
@@ -85,15 +91,23 @@ object ReviewReminderManager {
 
         val prefs = Prefs(context)
         val repo = VocabRepository(context.applicationContext)
-        val dueCount = try {
-            repo.getDueCountNow()
+        val (dueCount, reviewedToday) = try {
+            repo.getDueCountNow() to repo.getReviewedTodayCount()
+        } catch (_: Throwable) {
+            0 to 0
         } finally {
-            repo.close()
+            try {
+                repo.close()
+            } catch (_: Throwable) {
+            }
         }
         if (dueCount <= 0) return
 
-        val todayTarget = if (prefs.dailyReviewLimit > 0) {
-            minOf(dueCount, prefs.dailyReviewLimit)
+        // Respect already-completed daily review goal so users aren't nagged after finishing today's set
+        val remainingTarget = if (prefs.dailyReviewLimit > 0) {
+            val quotaLeft = (prefs.dailyReviewLimit - reviewedToday).coerceAtLeast(0)
+            if (quotaLeft <= 0) return
+            minOf(dueCount, quotaLeft)
         } else {
             dueCount
         }
@@ -112,15 +126,22 @@ object ReviewReminderManager {
 
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle("今日有 $todayTarget 个 X 生词等待复习")
+            .setContentTitle("今日还有 $remainingTarget 个 X 生词等待复习")
             .setContentText("趁遗忘曲线黄金期花 2 分钟刷完今日磁卡吧")
             .setAutoCancel(true)
             .setContentIntent(contentPi)
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
             .build()
 
-        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.notify(NOTIFICATION_ID, notification)
+        try {
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            nm.notify(NOTIFICATION_ID, notification)
+        } catch (_: SecurityException) {
+        }
+    }
+
+    internal fun runAsync(task: () -> Unit) {
+        bgExecutor.execute(task)
     }
 
     private fun buildAlarmPendingIntent(context: Context): PendingIntent {
@@ -138,13 +159,22 @@ object ReviewReminderManager {
 
 class ReminderReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        when (intent.action) {
-            ReviewReminderManager.ACTION_DAILY_REMINDER -> {
-                ReviewReminderManager.postReminderIfDue(context)
-                ReviewReminderManager.syncSchedule(context)
-            }
-            Intent.ACTION_BOOT_COMPLETED -> {
-                ReviewReminderManager.syncSchedule(context)
+        val action = intent.action ?: return
+        val appCtx = context.applicationContext
+        val pendingResult = goAsync()
+        ReviewReminderManager.runAsync {
+            try {
+                when (action) {
+                    ReviewReminderManager.ACTION_DAILY_REMINDER -> {
+                        ReviewReminderManager.postReminderIfDue(appCtx)
+                        ReviewReminderManager.syncSchedule(appCtx)
+                    }
+                    Intent.ACTION_BOOT_COMPLETED -> {
+                        ReviewReminderManager.syncSchedule(appCtx)
+                    }
+                }
+            } finally {
+                pendingResult.finish()
             }
         }
     }

@@ -4,9 +4,10 @@ import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
-import java.text.SimpleDateFormat
+import com.xword.app.util.TextSanitizer
+import java.time.LocalDate
+import java.time.format.DateTimeFormatter
 import java.util.Calendar
-import java.util.Date
 import java.util.Locale
 
 enum class VocabFilter {
@@ -14,15 +15,15 @@ enum class VocabFilter {
 }
 
 /**
- * SQLite vocabulary repository (v3):
+ * SQLite vocabulary repository (v4):
  *  - Many-to-Many Words <-> Tweet Sentences (`vocab`, `sentences`, `vocab_sentences`)
  *  - Ebbinghaus / SM-2 Spaced Repetition fields (`stage`, `ease_factor`, `next_review_at`, `last_reviewed_at`)
  *  - Daily study log (`review_log`) for daily review caps and streak tracking
- *  - Automatic lossless migration from v1 and v2
+ *  - Automatic lossless migration from v1/v2/v3 (v4 cleans emojis & URLs from stored sentences)
  */
-class VocabRepository(context: Context) : SQLiteOpenHelper(context, "xword_vocab.db", null, 3) {
+class VocabRepository(context: Context) : SQLiteOpenHelper(context, "xword_vocab.db", null, 4) {
 
-    private val dayFmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+    private val dayFmt: DateTimeFormatter = DateTimeFormatter.ISO_LOCAL_DATE
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
@@ -62,6 +63,62 @@ class VocabRepository(context: Context) : SQLiteOpenHelper(context, "xword_vocab
         if (oldVersion < 3) {
             addSrsColumnsSafe(db)
             createReviewLogTable(db)
+        }
+        if (oldVersion < 4) {
+            sanitizeExistingSentencesSafe(db)
+        }
+    }
+
+    private fun sanitizeExistingSentencesSafe(db: SQLiteDatabase) {
+        try {
+            // 1. Clean vocab.context_sentence
+            val vocabUpdates = mutableListOf<Pair<Long, String>>()
+            db.rawQuery(
+                "SELECT id, context_sentence FROM vocab WHERE length(trim(context_sentence)) > 0",
+                null
+            ).use { c ->
+                while (c.moveToNext()) {
+                    val id = c.getLong(0)
+                    val raw = c.getString(1).orEmpty()
+                    val cleaned = TextSanitizer.cleanSentence(raw)
+                    if (cleaned.isNotEmpty() && cleaned != raw) {
+                        vocabUpdates.add(id to cleaned)
+                    }
+                }
+            }
+            for ((id, cleaned) in vocabUpdates) {
+                val cv = ContentValues().apply { put("context_sentence", cleaned) }
+                db.update("vocab", cv, "id = ?", arrayOf(id.toString()))
+            }
+
+            // 2. Clean sentences.text (and norm_text safely when no collision)
+            val sentUpdates = mutableListOf<Triple<Long, String, String>>()
+            db.rawQuery("SELECT id, text, norm_text FROM sentences", null).use { c ->
+                while (c.moveToNext()) {
+                    val id = c.getLong(0)
+                    val raw = c.getString(1).orEmpty()
+                    val oldNorm = c.getString(2).orEmpty()
+                    val cleaned = TextSanitizer.cleanSentence(raw)
+                    if (cleaned.isNotEmpty() && cleaned != raw) {
+                        sentUpdates.add(Triple(id, cleaned, oldNorm))
+                    }
+                }
+            }
+            for ((id, cleaned, oldNorm) in sentUpdates) {
+                val newNorm = normalizeSentenceKey(cleaned)
+                val cv = ContentValues().apply { put("text", cleaned) }
+                if (newNorm != oldNorm) {
+                    val collision = db.rawQuery(
+                        "SELECT id FROM sentences WHERE norm_text = ? AND id != ? LIMIT 1",
+                        arrayOf(newNorm, id.toString())
+                    ).use { it.moveToFirst() }
+                    if (!collision) {
+                        cv.put("norm_text", newNorm)
+                    }
+                }
+                db.update("sentences", cv, "id = ?", arrayOf(id.toString()))
+            }
+        } catch (_: Throwable) {
         }
     }
 
@@ -238,10 +295,16 @@ class VocabRepository(context: Context) : SQLiteOpenHelper(context, "xword_vocab
             put("mastered", if (newMastered) 1 else 0)
             put("updated_at", now)
         }
-        writableDatabase.update("vocab", cv, "id = ?", arrayOf(id.toString()))
-
-        if (rating == ReviewRating.GOOD) {
-            incrementTodayReviewLog()
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.update("vocab", cv, "id = ?", arrayOf(id.toString()))
+            if (rating == ReviewRating.GOOD) {
+                incrementTodayReviewLog(db)
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
         }
         return findById(id)
     }
@@ -256,12 +319,18 @@ class VocabRepository(context: Context) : SQLiteOpenHelper(context, "xword_vocab
             put("mastered", if (entryBefore.mastered) 1 else 0)
             put("updated_at", entryBefore.updatedAt)
         }
-        db.update("vocab", cv, "id = ?", arrayOf(entryBefore.id.toString()))
-        if (decrementTodayLog) {
-            db.execSQL(
-                "UPDATE review_log SET reviewed_count = MAX(0, reviewed_count - 1) WHERE day_key = ?",
-                arrayOf(todayKey())
-            )
+        db.beginTransaction()
+        try {
+            db.update("vocab", cv, "id = ?", arrayOf(entryBefore.id.toString()))
+            if (decrementTodayLog) {
+                db.execSQL(
+                    "UPDATE review_log SET reviewed_count = MAX(0, reviewed_count - 1) WHERE day_key = ?",
+                    arrayOf(todayKey())
+                )
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
         }
     }
 
@@ -275,11 +344,10 @@ class VocabRepository(context: Context) : SQLiteOpenHelper(context, "xword_vocab
         return cal.timeInMillis
     }
 
-    private fun todayKey(): String = dayFmt.format(Date())
+    private fun todayKey(): String = LocalDate.now().format(dayFmt)
 
-    private fun incrementTodayReviewLog() {
+    private fun incrementTodayReviewLog(db: SQLiteDatabase = writableDatabase) {
         val key = todayKey()
-        val db = writableDatabase
         db.execSQL(
             """
             INSERT INTO review_log (day_key, reviewed_count) VALUES (?, 1)
@@ -308,15 +376,15 @@ class VocabRepository(context: Context) : SQLiteOpenHelper(context, "xword_vocab
         }
         if (reviewedDays.isEmpty()) return 0
 
-        val cal = Calendar.getInstance()
+        var cursorDay = LocalDate.now()
         var streak = 0
         // If user hasn't reviewed today yet, still count streak ending yesterday
-        if (dayFmt.format(cal.time) !in reviewedDays) {
-            cal.add(Calendar.DAY_OF_YEAR, -1)
+        if (cursorDay.format(dayFmt) !in reviewedDays) {
+            cursorDay = cursorDay.minusDays(1)
         }
-        while (dayFmt.format(cal.time) in reviewedDays) {
+        while (cursorDay.format(dayFmt) in reviewedDays) {
             streak++
-            cal.add(Calendar.DAY_OF_YEAR, -1)
+            cursorDay = cursorDay.minusDays(1)
         }
         return streak
     }
@@ -436,69 +504,75 @@ class VocabRepository(context: Context) : SQLiteOpenHelper(context, "xword_vocab
         contextSentence: String,
         author: String
     ): VocabEntry {
-        val cleanWord = word.trim()
-        val cleanCtx = contextSentence.trim()
-        val cleanAuthor = author.trim()
+        val cleanWord = word.trim().take(120)
+        val cleanCtx = TextSanitizer.cleanSentence(contextSentence)
+        val cleanAuthor = author.trim().take(60)
         val now = System.currentTimeMillis()
         val db = writableDatabase
 
-        val existing = readableDatabase.rawQuery(
-            "SELECT * FROM vocab WHERE word = ? COLLATE NOCASE LIMIT 1",
-            arrayOf(cleanWord)
-        ).use { c ->
-            if (c.moveToFirst()) readEntry(c) else null
-        }
+        var vocabId = -1L
+        db.beginTransaction()
+        try {
+            val existing = db.rawQuery(
+                "SELECT * FROM vocab WHERE word = ? COLLATE NOCASE LIMIT 1",
+                arrayOf(cleanWord)
+            ).use { c ->
+                if (c.moveToFirst()) readEntry(c) else null
+            }
 
-        val vocabId: Long
-        if (existing != null) {
-            val newContext = if (cleanCtx.isNotBlank()) cleanCtx else existing.contextSentence
-            val newAuthor = if (cleanAuthor.isNotBlank()) cleanAuthor else existing.author
-            val newPhonetic = if (phonetic.isNotBlank()) phonetic else existing.phonetic
-            val newTranslation = if (translation.isNotBlank()) translation else existing.translation
-            val newTags = if (tags.isNotBlank()) tags else existing.tags
-            val newCount = existing.lookupCount + 1
+            if (existing != null) {
+                val newContext = if (cleanCtx.isNotBlank()) cleanCtx else existing.contextSentence
+                val newAuthor = if (cleanAuthor.isNotBlank()) cleanAuthor else existing.author
+                val newPhonetic = if (phonetic.isNotBlank()) phonetic else existing.phonetic
+                val newTranslation = if (translation.isNotBlank()) translation else existing.translation
+                val newTags = if (tags.isNotBlank()) tags else existing.tags
+                val newCount = existing.lookupCount + 1
 
-            val cv = ContentValues().apply {
-                put("phonetic", newPhonetic)
-                put("translation", newTranslation)
-                put("tags", newTags)
-                put("context_sentence", newContext)
-                put("author", newAuthor)
-                put("lookup_count", newCount)
-                // Looking up a previously mastered word again brings it back into active review!
-                if (existing.mastered) {
+                val cv = ContentValues().apply {
+                    put("phonetic", newPhonetic)
+                    put("translation", newTranslation)
+                    put("tags", newTags)
+                    put("context_sentence", newContext)
+                    put("author", newAuthor)
+                    put("lookup_count", newCount)
+                    // Looking up a previously mastered word again brings it back into active review!
+                    if (existing.mastered) {
+                        put("mastered", 0)
+                        put("stage", 0)
+                        put("next_review_at", now)
+                    }
+                    put("updated_at", now)
+                }
+                db.update("vocab", cv, "id = ?", arrayOf(existing.id.toString()))
+                vocabId = existing.id
+            } else {
+                val cv = ContentValues().apply {
+                    put("word", cleanWord)
+                    put("phonetic", phonetic)
+                    put("translation", translation)
+                    put("tags", tags)
+                    put("context_sentence", cleanCtx)
+                    put("author", cleanAuthor)
+                    put("ai_note", "")
+                    put("user_note", "")
+                    put("lookup_count", 1)
                     put("mastered", 0)
                     put("stage", 0)
-                    put("next_review_at", now)
+                    put("ease_factor", 2.5f)
+                    put("next_review_at", 0L)
+                    put("last_reviewed_at", 0L)
+                    put("created_at", now)
+                    put("updated_at", now)
                 }
-                put("updated_at", now)
+                vocabId = db.insert("vocab", null, cv)
             }
-            db.update("vocab", cv, "id = ?", arrayOf(existing.id.toString()))
-            vocabId = existing.id
-        } else {
-            val cv = ContentValues().apply {
-                put("word", cleanWord)
-                put("phonetic", phonetic)
-                put("translation", translation)
-                put("tags", tags)
-                put("context_sentence", cleanCtx)
-                put("author", cleanAuthor)
-                put("ai_note", "")
-                put("user_note", "")
-                put("lookup_count", 1)
-                put("mastered", 0)
-                put("stage", 0)
-                put("ease_factor", 2.5f)
-                put("next_review_at", 0L)
-                put("last_reviewed_at", 0L)
-                put("created_at", now)
-                put("updated_at", now)
-            }
-            vocabId = db.insert("vocab", null, cv)
-        }
 
-        if (cleanCtx.isNotBlank() && vocabId > 0L) {
-            linkSentenceInternal(db, vocabId, cleanCtx, cleanAuthor, now)
+            if (cleanCtx.isNotBlank() && vocabId > 0L) {
+                linkSentenceInternal(db, vocabId, cleanCtx, cleanAuthor, now)
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
         }
 
         return findById(vocabId) ?: VocabEntry(
@@ -544,9 +618,15 @@ class VocabRepository(context: Context) : SQLiteOpenHelper(context, "xword_vocab
 
     fun deleteById(id: Long) {
         val db = writableDatabase
-        db.delete("vocab_sentences", "vocab_id = ?", arrayOf(id.toString()))
-        db.delete("vocab", "id = ?", arrayOf(id.toString()))
-        cleanupOrphanSentences(db)
+        db.beginTransaction()
+        try {
+            db.delete("vocab_sentences", "vocab_id = ?", arrayOf(id.toString()))
+            db.delete("vocab", "id = ?", arrayOf(id.toString()))
+            cleanupOrphanSentences(db)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
     }
 
     fun deleteByWord(word: String) {
@@ -641,34 +721,35 @@ class VocabRepository(context: Context) : SQLiteOpenHelper(context, "xword_vocab
     private fun attachSentencesToWords(words: List<VocabEntry>): List<VocabEntry> {
         if (words.isEmpty()) return emptyList()
         val db = readableDatabase
-        val wordIds = words.map { it.id }
-        val placeholders = wordIds.joinToString(",") { "?" }
-        val idArgs = wordIds.map { it.toString() }.toTypedArray()
-
         val rawMap = HashMap<Long, MutableList<SentenceItem>>()
         val allSentenceIds = LinkedHashSet<Long>()
 
-        db.rawQuery(
-            """
-            SELECT vs.vocab_id, s.id, s.text, s.author, s.created_at
-            FROM vocab_sentences vs
-            INNER JOIN sentences s ON s.id = vs.sentence_id
-            WHERE vs.vocab_id IN ($placeholders)
-            ORDER BY vs.created_at DESC
-            """.trimIndent(),
-            idArgs
-        ).use { c ->
-            while (c.moveToNext()) {
-                val vid = c.getLong(0)
-                val sid = c.getLong(1)
-                allSentenceIds.add(sid)
-                val item = SentenceItem(
-                    id = sid,
-                    text = c.getString(2).orEmpty(),
-                    author = c.getString(3).orEmpty(),
-                    createdAt = c.getLong(4)
-                )
-                rawMap.getOrPut(vid) { mutableListOf() }.add(item)
+        // Chunk IN (...) batches below SQLite's 999 bind-parameter limit so 1,000+ word vocabularies never crash
+        for (chunk in words.map { it.id }.chunked(400)) {
+            val placeholders = chunk.joinToString(",") { "?" }
+            val idArgs = chunk.map { it.toString() }.toTypedArray()
+            db.rawQuery(
+                """
+                SELECT vs.vocab_id, s.id, s.text, s.author, s.created_at
+                FROM vocab_sentences vs
+                INNER JOIN sentences s ON s.id = vs.sentence_id
+                WHERE vs.vocab_id IN ($placeholders)
+                ORDER BY vs.created_at DESC
+                """.trimIndent(),
+                idArgs
+            ).use { c ->
+                while (c.moveToNext()) {
+                    val vid = c.getLong(0)
+                    val sid = c.getLong(1)
+                    allSentenceIds.add(sid)
+                    val item = SentenceItem(
+                        id = sid,
+                        text = c.getString(2).orEmpty(),
+                        author = c.getString(3).orEmpty(),
+                        createdAt = c.getLong(4)
+                    )
+                    rawMap.getOrPut(vid) { mutableListOf() }.add(item)
+                }
             }
         }
 
@@ -694,30 +775,33 @@ class VocabRepository(context: Context) : SQLiteOpenHelper(context, "xword_vocab
 
     private fun loadWordsBySentenceIds(sentenceIds: List<Long>): Map<Long, List<LinkedWordBrief>> {
         if (sentenceIds.isEmpty()) return emptyMap()
-        val placeholders = sentenceIds.joinToString(",") { "?" }
-        val args = sentenceIds.map { it.toString() }.toTypedArray()
         val result = HashMap<Long, MutableList<LinkedWordBrief>>()
-        readableDatabase.rawQuery(
-            """
-            SELECT vs.sentence_id, v.id, v.word, v.phonetic, v.translation, v.mastered
-            FROM vocab_sentences vs
-            INNER JOIN vocab v ON v.id = vs.vocab_id
-            WHERE vs.sentence_id IN ($placeholders)
-            ORDER BY vs.created_at ASC
-            """.trimIndent(),
-            args
-        ).use { c ->
-            while (c.moveToNext()) {
-                val sid = c.getLong(0)
-                result.getOrPut(sid) { mutableListOf() }.add(
-                    LinkedWordBrief(
-                        vocabId = c.getLong(1),
-                        word = c.getString(2).orEmpty(),
-                        phonetic = c.getString(3).orEmpty(),
-                        translation = c.getString(4).orEmpty(),
-                        mastered = c.getInt(5) == 1
+        val db = readableDatabase
+        for (chunk in sentenceIds.chunked(400)) {
+            val placeholders = chunk.joinToString(",") { "?" }
+            val args = chunk.map { it.toString() }.toTypedArray()
+            db.rawQuery(
+                """
+                SELECT vs.sentence_id, v.id, v.word, v.phonetic, v.translation, v.mastered
+                FROM vocab_sentences vs
+                INNER JOIN vocab v ON v.id = vs.vocab_id
+                WHERE vs.sentence_id IN ($placeholders)
+                ORDER BY vs.created_at ASC
+                """.trimIndent(),
+                args
+            ).use { c ->
+                while (c.moveToNext()) {
+                    val sid = c.getLong(0)
+                    result.getOrPut(sid) { mutableListOf() }.add(
+                        LinkedWordBrief(
+                            vocabId = c.getLong(1),
+                            word = c.getString(2).orEmpty(),
+                            phonetic = c.getString(3).orEmpty(),
+                            translation = c.getString(4).orEmpty(),
+                            mastered = c.getInt(5) == 1
+                        )
                     )
-                )
+                }
             }
         }
         return result

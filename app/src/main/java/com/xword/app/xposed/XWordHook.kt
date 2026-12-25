@@ -1136,7 +1136,7 @@ class XWordHook : IXposedHookLoadPackage {
             EXPAND_TRUNCATION_MARKERS.any { normalized.contains(it, ignoreCase = true) }
 
         if (!hasChrome && normalized.length <= 360) {
-            return normalized
+            return com.xword.app.util.TextSanitizer.cleanSentence(normalized)
         }
 
         val paragraphs = normalized.split(Regex("\\n+")).map { it.trim() }.filter { it.isNotEmpty() }
@@ -1192,7 +1192,7 @@ class XWordHook : IXposedHookLoadPackage {
                 result = result.substring(0, idx).trimEnd(' ', '·', '.', ',', '，', '|', '\n')
             }
         }
-        return result.trim()
+        return com.xword.app.util.TextSanitizer.cleanSentence(result.trim())
     }
 
     private fun collectAuthors(startView: View, screenTexts: List<String>): List<String> {

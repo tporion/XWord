@@ -102,8 +102,20 @@ object OnlineDictService {
 
     // ==================== URL Normalization Helpers ====================
 
+    private fun ensureHttpScheme(rawBase: String): String {
+        val trimmed = rawBase.trim().trimEnd('/')
+        if (trimmed.isEmpty()) return ""
+        return if (trimmed.startsWith("http://", ignoreCase = true) ||
+            trimmed.startsWith("https://", ignoreCase = true)
+        ) {
+            trimmed
+        } else {
+            "https://$trimmed"
+        }
+    }
+
     internal fun normalizeOpenAiBase(rawBase: String): String {
-        var b = rawBase.trim().trimEnd('/')
+        var b = ensureHttpScheme(rawBase)
         when {
             b.endsWith("/chat/completions") -> b = b.removeSuffix("/chat/completions").trimEnd('/')
             b.endsWith("/audio/speech") -> b = b.removeSuffix("/audio/speech").trimEnd('/')
@@ -117,7 +129,7 @@ object OnlineDictService {
     }
 
     internal fun normalizeAnthropicBase(rawBase: String): String {
-        var b = rawBase.trim().trimEnd('/')
+        var b = ensureHttpScheme(rawBase)
         when {
             b.endsWith("/messages") -> b = b.removeSuffix("/messages").trimEnd('/')
             b.endsWith("/models") -> b = b.removeSuffix("/models").trimEnd('/')
@@ -129,7 +141,7 @@ object OnlineDictService {
     }
 
     internal fun normalizeGeminiBase(rawBase: String): String {
-        var b = rawBase.trim().trimEnd('/')
+        var b = ensureHttpScheme(rawBase)
         if (b.endsWith("/models")) {
             b = b.removeSuffix("/models").trimEnd('/')
         }
@@ -152,6 +164,7 @@ object OnlineDictService {
         if (cleanBase.isEmpty() || cleanKey.isEmpty()) {
             return@withContext Result.failure(IllegalArgumentException("请先填写 API Base URL 和 API Key"))
         }
+        var conn: HttpURLConnection? = null
         try {
             val modelsEndpoint = when (protocol) {
                 AiProtocol.OPENAI -> "${normalizeOpenAiBase(cleanBase)}/models"
@@ -159,7 +172,7 @@ object OnlineDictService {
                 AiProtocol.GEMINI -> "${normalizeGeminiBase(cleanBase)}/models"
             }
 
-            val conn = (URL(modelsEndpoint).openConnection() as HttpURLConnection).apply {
+            conn = (URL(modelsEndpoint).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = 10000
                 readTimeout = 15000
@@ -174,10 +187,8 @@ object OnlineDictService {
                 }
             }
 
-            val code = conn.responseCode
-            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val body = stream?.let { BufferedReader(InputStreamReader(it, Charsets.UTF_8)).use { r -> r.readText() } }.orEmpty()
-            conn.disconnect()
+            val (code, body) = readResponse(conn, maxBytes = 2 * 1024 * 1024)
+            conn = null
 
             if (code !in 200..299) {
                 return@withContext Result.failure(RuntimeException("拉取失败 ($code): ${body.take(120)}"))
@@ -214,6 +225,8 @@ object OnlineDictService {
             }
         } catch (e: Exception) {
             Result.failure(RuntimeException("拉取模型失败：${e.message}"))
+        } finally {
+            conn?.disconnect()
         }
     }
 
@@ -430,12 +443,15 @@ object OnlineDictService {
         }
     }
 
-    private fun readResponse(conn: HttpURLConnection): Pair<Int, String> {
-        val code = conn.responseCode
-        val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-        val text = stream?.let { BufferedReader(InputStreamReader(it, Charsets.UTF_8)).use { r -> r.readText() } }.orEmpty()
-        conn.disconnect()
-        return code to text
+    private fun readResponse(conn: HttpURLConnection, maxBytes: Int = 512 * 1024): Pair<Int, String> {
+        return try {
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val text = stream?.use { readBoundedUtf8(it, maxBytes) }.orEmpty()
+            code to text
+        } finally {
+            conn.disconnect()
+        }
     }
 
     private fun httpGet(url: URL, timeoutMs: Int): String? {
@@ -447,12 +463,26 @@ object OnlineDictService {
         }
         return try {
             if (conn.responseCode in 200..299) {
-                BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
+                conn.inputStream.use { readBoundedUtf8(it, 512 * 1024) }
             } else {
                 null
             }
         } finally {
             conn.disconnect()
         }
+    }
+
+    private fun readBoundedUtf8(stream: java.io.InputStream, maxBytes: Int): String {
+        val baos = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var total = 0
+        while (total < maxBytes) {
+            val toRead = minOf(buf.size, maxBytes - total)
+            val n = stream.read(buf, 0, toRead)
+            if (n <= 0) break
+            baos.write(buf, 0, n)
+            total += n
+        }
+        return baos.toString(Charsets.UTF_8.name())
     }
 }

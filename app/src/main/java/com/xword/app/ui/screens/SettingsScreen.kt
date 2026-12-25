@@ -34,6 +34,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.xword.app.BuildConfig
 import com.xword.app.XWordApp
 import com.xword.app.data.VocabStats
 import com.xword.app.ui.apple.AppleCard
@@ -42,7 +43,6 @@ import com.xword.app.ui.apple.AppleIcons
 import com.xword.app.ui.apple.AppleSectionHeader
 import com.xword.app.ui.apple.AppleSwitch
 import com.xword.app.ui.apple.AppleTheme
-import com.xword.app.xposed.XWordHookStatus
 
 /**
  * Tab 3: Clean Apple System Settings Page.
@@ -64,6 +64,7 @@ fun SettingsScreen(
     onOpenModuleInfo: () -> Unit,
     onOpenAiConfig: () -> Unit,
     onOpenExport: () -> Unit,
+    onOpenAbout: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val colors = AppleTheme.colors
@@ -160,14 +161,14 @@ fun SettingsScreen(
             }
         }
 
-        // Group 3: Module & Extensions
+        // Group 3: Extensions & Data
         item(key = "extensions_group") {
             Column {
-                AppleSectionHeader(title = "模块与扩展")
+                AppleSectionHeader(title = "扩展与数据")
                 AppleCard(modifier = Modifier.fillMaxWidth()) {
                     SettingsNavRow(
-                        title = "Vector / LSPosed 模块",
-                        trailingValue = if (hookActive) "已激活 v${XWordHookStatus.hookVersion()}" else "未激活",
+                        title = "模块状态",
+                        trailingValue = if (hookActive) "已激活" else "未激活",
                         trailingDotColor = if (hookActive) colors.green else colors.orange,
                         onClick = onOpenModuleInfo
                     )
@@ -187,15 +188,14 @@ fun SettingsScreen(
             }
         }
 
-        item(key = "footer_version") {
-            BasicText(
-                text = "XWord v0.4.2",
-                style = TextStyle(color = colors.tertiaryLabel, fontSize = 12.sp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 4.dp)
-                    .padding(horizontal = 8.dp)
-            )
+        item(key = "about_group") {
+            AppleCard(modifier = Modifier.fillMaxWidth()) {
+                SettingsNavRow(
+                    title = "关于 XWord",
+                    trailingValue = "v${BuildConfig.VERSION_NAME}",
+                    onClick = onOpenAbout
+                )
+            }
         }
     }
 }

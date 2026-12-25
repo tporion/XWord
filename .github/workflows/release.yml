@@ -60,7 +60,12 @@ jobs:
           TAG="${{ steps.apk.outputs.tag }}"
           FILE="${{ steps.apk.outputs.file }}"
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$FILE" --clobber
+            EXISTING=$(gh release view "$TAG" --json assets --jq '.assets[].name' | grep -i '\.apk$' || true)
+            if [ -n "$EXISTING" ]; then
+              echo "Release $TAG already contains APK asset ($EXISTING); skipping overwrite to preserve signature."
+            else
+              gh release upload "$TAG" "$FILE"
+            fi
           else
             gh release create "$TAG" "$FILE" --title "XWord ${TAG}" --generate-notes
           fi

@@ -4,11 +4,14 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.widget.Toast
 import androidx.core.content.FileProvider
 import com.xword.app.data.VocabEntry
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
+import java.time.Instant
+import java.time.LocalDateTime
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 enum class ExportFormat(val ext: String, val mime: String, val label: String) {
@@ -20,8 +23,12 @@ enum class ExportFormat(val ext: String, val mime: String, val label: String) {
 
 object VocabExporter {
 
-    private val dateFmt = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault())
-    private val fileDateFmt = SimpleDateFormat("yyyyMMdd_HHmm", Locale.getDefault())
+    private val dateFmt: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm", Locale.US)
+    private val fileDateFmt: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyyMMdd_HHmm", Locale.US)
+    private const val MAX_KEPT_EXPORT_FILES = 5
+
+    private fun formatEpoch(ms: Long): String =
+        Instant.ofEpochMilli(ms).atZone(ZoneId.systemDefault()).format(dateFmt)
 
     private fun allSentencesOf(e: VocabEntry): List<Pair<String, String>> {
         if (e.sentences.isNotEmpty()) {
@@ -49,10 +56,14 @@ object VocabExporter {
                         val sentences = allSentencesOf(e)
                         sentences.forEachIndexed { idx, (text, _) ->
                             if (idx > 0) append("<br>")
-                            val highlighted = text.replace(
-                                Regex("(?i)\\b${Regex.escape(e.word)}\\w*"),
-                                "<b>$0</b>"
-                            )
+                            val highlighted = if (e.word.isNotBlank()) {
+                                text.replace(
+                                    Regex("(?i)\\b${Regex.escape(e.word)}\\w*"),
+                                    "<b>$0</b>"
+                                )
+                            } else {
+                                text
+                            }
                             append(highlighted)
                         }
                         if (e.aiNote.isNotBlank()) {
@@ -83,7 +94,7 @@ object VocabExporter {
                         e.userNote.replace("\n", " "),
                         e.lookupCount.toString(),
                         if (e.mastered) "已掌握" else "待复习",
-                        dateFmt.format(Date(e.updatedAt))
+                        formatEpoch(e.updatedAt)
                     )
                     append(cols.joinToString(",") { csvEscape(it) })
                     append("\n")
@@ -92,7 +103,7 @@ object VocabExporter {
 
             ExportFormat.MARKDOWN -> buildString {
                 append("# XWord 英语生词本\n\n")
-                append("> 导出时间：${dateFmt.format(Date())} · 共 ${entries.size} 词\n\n")
+                append("> 导出时间：${LocalDateTime.now().format(dateFmt)} · 共 ${entries.size} 词\n\n")
                 for (e in entries) {
                     val phonetic = if (e.phonetic.isNotBlank()) " `/${e.phonetic}/`" else ""
                     val count = if (e.lookupCount > 1) " *(查 ${e.lookupCount} 次)*" else ""
@@ -124,25 +135,45 @@ object VocabExporter {
     }
 
     fun copyToClipboard(context: Context, content: String, label: String) {
-        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
         cm.setPrimaryClip(ClipData.newPlainText(label, content))
     }
 
-    fun shareAsFile(context: Context, entries: List<VocabEntry>, format: ExportFormat) {
+    /**
+     * Renders and writes the export file (call on Dispatchers.IO), pruning old export files
+     * so cacheDir/exports never grows unbounded.
+     */
+    fun prepareExportFile(context: Context, entries: List<VocabEntry>, format: ExportFormat): File {
         val content = render(entries, format)
         val dir = File(context.cacheDir, "exports").apply { mkdirs() }
-        val fileName = "xword_${fileDateFmt.format(Date())}.${format.ext}"
+        pruneOldExports(dir)
+        val fileName = "xword_${LocalDateTime.now().format(fileDateFmt)}.${format.ext}"
         val file = File(dir, fileName)
         file.writeText(content, Charsets.UTF_8)
+        return file
+    }
 
-        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-        val intent = Intent(Intent.ACTION_SEND).apply {
-            type = format.mime
-            putExtra(Intent.EXTRA_STREAM, uri)
-            putExtra(Intent.EXTRA_SUBJECT, "XWord 生词本导出 ($fileName)")
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    fun launchShareIntent(context: Context, file: File, format: ExportFormat) {
+        try {
+            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = format.mime
+                putExtra(Intent.EXTRA_STREAM, uri)
+                putExtra(Intent.EXTRA_SUBJECT, "XWord 生词本导出 (${file.name})")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            context.startActivity(Intent.createChooser(intent, "导出 ${format.label}"))
+        } catch (_: Throwable) {
+            Toast.makeText(context, "无法调起系统分享菜单", Toast.LENGTH_SHORT).show()
         }
-        context.startActivity(Intent.createChooser(intent, "导出 ${format.label}"))
+    }
+
+    private fun pruneOldExports(dir: File) {
+        try {
+            val files = dir.listFiles()?.filter { it.isFile }?.sortedByDescending { it.lastModified() }.orEmpty()
+            files.drop(MAX_KEPT_EXPORT_FILES - 1).forEach { it.delete() }
+        } catch (_: Throwable) {
+        }
     }
 
     private fun cleanTsv(s: String): String = s.replace("\t", " ").replace("\r", "").replace("\n", "<br>").trim()

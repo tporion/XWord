@@ -44,23 +44,32 @@ enum class AiProtocol(val id: String, val label: String) {
     }
 }
 
-enum class TtsProtocol(val id: String, val label: String) {
-    OPENAI("openai", "OpenAI TTS 兼容"),
-    GEMINI("gemini", "Gemini TTS");
+enum class NeuralVoice(
+    val shortName: String,
+    val displayName: String,
+    val subtitle: String,
+    val shortBadge: String,
+    val accentType: Int // 2 = US, 1 = UK
+) {
+    US_EMMA("en-US-EmmaMultilingualNeural", "美式女声 · Emma", "自然温润，默认推荐", "美式 · Emma", 2),
+    US_ANDREW("en-US-AndrewMultilingualNeural", "美式男声 · Andrew", "播客质感，清晰沉稳", "美式 · Andrew", 2),
+    US_AVA("en-US-AvaMultilingualNeural", "美式女声 · Ava", "明快流畅，日常对话感", "美式 · Ava", 2),
+    UK_HOLLIE("en-GB-HollieNeural", "英式女声 · Hollie", "标准英音，咬字清晰", "英式 · Hollie", 1),
+    UK_OLIVER("en-GB-OliverNeural", "英式男声 · Oliver", "纯正英音，优雅低沉", "英式 · Oliver", 1);
 
     companion object {
-        fun fromId(id: String?): TtsProtocol =
-            entries.firstOrNull { it.id == id } ?: OPENAI
+        fun fromShortName(name: String?): NeuralVoice =
+            entries.firstOrNull { it.shortName == name } ?: US_EMMA
     }
 }
 
 enum class TtsScope(val id: String, val label: String) {
-    SENTENCE_ONLY("sentence_only", "仅例句"),
-    ALL("all", "单词与例句");
+    ALL("all", "单词与例句统一"),
+    SENTENCE_ONLY("sentence_only", "仅例句");
 
     companion object {
         fun fromId(id: String?): TtsScope =
-            entries.firstOrNull { it.id == id } ?: SENTENCE_ONLY
+            entries.firstOrNull { it.id == id } ?: ALL
     }
 }
 

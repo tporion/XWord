@@ -1,0 +1,30 @@
+THIRD-PARTY NOTICES AND ATTRIBUTIONS
+
+XWord incorporates or depends on the following open-source projects and datasets:
+
+1. ECDICT (Free English to Chinese Dictionary Database)
+   - Repository: https://github.com/skywind3000/ECDICT
+   - Author: skywind3000
+   - License: MIT License
+   - Usage: Used to build the compressed offline dictionary database (`app/src/main/assets/dict.bin`).
+
+2. AndroidLiquidGlass (backdrop-android & shapes-android)
+   - Repository: https://github.com/Kyant0/AndroidLiquidGlass
+   - Author: Kyant0
+   - License: Apache License 2.0
+   - Usage: Real-time AGSL Liquid Glass dock refraction and continuous Apple-style shapes.
+
+3. Xposed Framework API (`de.robv.android.xposed:api`)
+   - Repository: https://github.com/rovo89/XposedBridge
+   - License: Apache License 2.0
+   - Usage: Compile-time Xposed/LSPosed/Vector module API (`compileOnly`).
+
+4. AndroidX & Jetpack Compose / Kotlin Coroutines
+   - License: Apache License 2.0
+
+5. AnkiDroid FlashCardsContract API Specification
+   - Repository: https://github.com/ankidroid/Anki-Android
+   - License: GPL-3.0-or-later / LGPL-3.0-or-later (API module)
+   - Usage: Inter-process ContentProvider integration (`content://com.ichi2.anki.flashcards`)
+     via Android's standard Intent/ContentResolver IPC mechanism; no AnkiDroid source
+     code or library artifacts are bundled in XWord.

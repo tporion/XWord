@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Subtle card drop shadow -->
+    <path
+        android:fillColor="#180F172A"
+        android:pathData="M34,30 L64,30 L78,44 L78,78 C78,81.3 75.3,84 72,84 L34,84 C30.7,84 28,81.3 28,78 L28,36 C28,32.7 30.7,30 34,30 Z" />
+    <!-- Crisp light card silhouette with subtle border -->
+    <path
+        android:fillColor="#F4F7FC"
+        android:strokeColor="#DDE6F3"
+        android:strokeWidth="1.2"
+        android:pathData="M34,27 L64,27 L78,41 L78,75 C78,78.3 75.3,81 72,81 L34,81 C30.7,81 28,78.3 28,75 L28,33 C28,29.7 30.7,27 34,27 Z" />
+    <!-- Folded Apple Blue top-right corner tab -->
+    <path
+        android:fillColor="#007AFF"
+        android:pathData="M64,27 L64,37 C64,39.2 65.8,41 68,41 L78,41 Z" />
+    <!-- Subtle inner highlight line along fold -->
+    <path
+        android:fillColor="#33007AFF"
+        android:pathData="M64,41 L78,41 L78,43 L68,43 C65.8,43 64,41.8 64,41 Z" />
+    <!-- Bold geometric dark-slate letter W -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#1C1C1E"
+        android:strokeWidth="5.2"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M37.5,47 L43.5,67 L53,51.5 L62.5,67 L68.5,47" />
+</vector>

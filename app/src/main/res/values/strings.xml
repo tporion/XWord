@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">XWord</string>
+    <string name="action_lookup">查词</string>
+    <string name="action_lookup_external">XWord 查词</string>
+</resources>

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <!-- Exclude API keys / preferences and regeneratable 50MB dictionary DB from cloud backup -->
+    <exclude domain="sharedpref" path="xword_prefs.xml" />
+    <exclude domain="database" path="ecdict_v2.db" />
+    <exclude domain="database" path="ecdict_v2.db-journal" />
+    <exclude domain="database" path="ecdict_v2.db-wal" />
+    <exclude domain="database" path="ecdict_v2.db-shm" />
+</full-backup-content>
